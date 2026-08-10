@@ -1,0 +1,9 @@
+=== ZenMux Test Log ===
+Timestamp: 2026-07-09T$(date +%H:%M:%S)
+MODEL: anthropic/claude-fable-5-free
+TEST: Math problem
+STATUS: FAIL
+HTTP_CODE: 402
+ELAPSED_MS: 909
+ERROR: Access denied: this model is only available to accounts with a balance greater than 0. This is an anti-abuse measure, not a usage charge.
+======================

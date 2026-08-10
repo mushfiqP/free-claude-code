@@ -1,0 +1,12 @@
+=== ZenMux Model Test Report ===
+Model: anthropic/claude-fable-5-free
+Test: Reasoning problem (bat & ball + 5 machines/5 minutes/5 widgets)
+Timestamp: 2026-07-09
+
+Result: FAIL
+HTTP Code: 402
+Elapsed: 898 ms
+Error: Access denied: this model is only available to accounts with a balance greater than 0. This is an anti-abuse measure, not a usage charge.
+
+=== Raw Output File ===
+/Users/mash/Work/personal/merger_llm_api/free-claude-code/zenmux-test-results/fable-reasoning.json
