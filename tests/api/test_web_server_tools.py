@@ -6,69 +6,85 @@ import httpx
 import pytest
 from fastapi.responses import JSONResponse, StreamingResponse
 
-import api.web_tools.constants as web_tool_constants
-from api.handlers import MessagesHandler
-from api.model_router import ModelRouter, ResolvedModel, RoutedMessagesRequest
-from api.models.anthropic import Message, MessagesRequest, Tool
-from api.web_tools import egress as web_egress
-from api.web_tools.egress import (
+import free_claude_code.api.web_tools.constants as web_tool_constants
+from free_claude_code.api.handlers import MessagesHandler
+from free_claude_code.api.web_tools import egress as web_egress
+from free_claude_code.api.web_tools.egress import (
     WebFetchEgressPolicy,
     WebFetchEgressViolation,
     enforce_web_fetch_egress,
 )
-from api.web_tools.outbound import (
+from free_claude_code.api.web_tools.outbound import (
     _drain_response_body_capped,
     _read_response_body_capped,
     _run_web_fetch,
 )
-from api.web_tools.request import is_web_server_tool_request
-from api.web_tools.streaming import stream_web_server_tool_response
-from config.provider_catalog import PROVIDER_CATALOG
-from config.settings import Settings
-from core.anthropic.stream_contracts import (
+from free_claude_code.api.web_tools.request import is_web_server_tool_request
+from free_claude_code.api.web_tools.streaming import stream_web_server_tool_response
+from free_claude_code.application.errors import InvalidRequestError
+from free_claude_code.application.routing import (
+    ModelRouter,
+    ResolvedModel,
+    RoutedMessagesRequest,
+)
+from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
+from free_claude_code.config.reasoning import ReasoningPreference
+from free_claude_code.config.settings import Settings
+from free_claude_code.core.anthropic.models import Message, MessagesRequest, Tool
+from free_claude_code.core.anthropic.stream_contracts import (
     assert_anthropic_stream_contract,
     parse_sse_text,
     text_content,
 )
-from messaging.event_parser import parse_cli_event
-from providers.exceptions import InvalidRequestError
+from free_claude_code.core.reasoning import ReasoningPolicy
+from free_claude_code.core.version import package_version
+from free_claude_code.messaging.event_parser import parse_cli_event
 
 _STRICT_EGRESS = WebFetchEgressPolicy(
     allow_private_network_targets=False,
     allowed_schemes=frozenset({"http", "https"}),
 )
-_OPENAI_CHAT_PROVIDER_IDS = tuple(
-    provider_id
-    for provider_id, descriptor in PROVIDER_CATALOG.items()
-    if descriptor.transport_type == "openai_chat"
-)
-_ANTHROPIC_MESSAGES_PROVIDER_IDS = tuple(
-    provider_id
-    for provider_id, descriptor in PROVIDER_CATALOG.items()
-    if descriptor.transport_type == "anthropic_messages"
-)
+_PROVIDER_IDS = tuple(PROVIDER_CATALOG)
+
+
+def test_web_tool_user_agent_reports_installed_package_version() -> None:
+    assert {
+        "User-Agent": (f"Mozilla/5.0 compatible; free-claude-code/{package_version()}")
+    } == web_tool_constants._WEB_TOOL_HTTP_HEADERS
 
 
 class FixedProviderModelRouter(ModelRouter):
-    """Test double: pin ``provider_id`` for OpenAI vs native routing assertions."""
+    """Test double that pins provider identity."""
 
-    def __init__(self, settings: Settings, provider_id: str) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        provider_id: str,
+        *,
+        provider_model: str | None = None,
+    ) -> None:
         super().__init__(settings)
         self._fixed_provider_id = provider_id
+        self._fixed_provider_model = provider_model
 
     def resolve_messages_request(
         self, request: MessagesRequest
     ) -> RoutedMessagesRequest:
+        provider_model = self._fixed_provider_model or request.model
         resolved = ResolvedModel(
             original_model=request.model,
             provider_id=self._fixed_provider_id,
-            provider_model=request.model,
-            provider_model_ref=f"{self._fixed_provider_id}/{request.model}",
-            thinking_enabled=False,
+            provider_model=provider_model,
+            provider_model_ref=f"{self._fixed_provider_id}/{provider_model}",
+            reasoning_preference=ReasoningPreference.OFF,
         )
         routed = request.model_copy(deep=True)
         routed.model = resolved.provider_model
-        return RoutedMessagesRequest(request=routed, resolved=resolved)
+        return RoutedMessagesRequest(
+            request=routed,
+            resolved=resolved,
+            reasoning=ReasoningPolicy.off(),
+        )
 
 
 def test_web_server_tool_not_detected_when_tool_only_listed():
@@ -108,16 +124,16 @@ def test_web_server_tool_not_detected_when_forced_name_missing_from_tools():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider_id", _OPENAI_CHAT_PROVIDER_IDS)
-async def test_service_rejects_forced_server_tool_on_openai_when_disabled(
+@pytest.mark.parametrize("provider_id", _PROVIDER_IDS)
+async def test_service_rejects_forced_server_tool_when_local_handler_is_disabled(
     provider_id: str,
 ):
-    """OpenAI Chat upstreams cannot run forced server tools without the local handler."""
+    """Every provider needs FCC's local handler for forced server tools."""
     settings = Settings()
     assert settings.enable_web_server_tools is False
     service = MessagesHandler(
         settings,
-        provider_getter=lambda _: MagicMock(),
+        provider_resolver=lambda _: MagicMock(),
         model_router=FixedProviderModelRouter(settings, provider_id),
     )
     request = MessagesRequest(
@@ -266,7 +282,9 @@ async def test_run_web_fetch_follows_redirect_when_each_hop_is_allowed():
     )
     res_ok = _aiohttp_response(200, url="http://8.8.8.8/final", body=b"hello world")
     client_cm, session = _aiohttp_client_session_patch(res_redirect, res_ok)
-    with patch("api.web_tools.outbound.ClientSession", return_value=client_cm):
+    with patch(
+        "free_claude_code.api.web_tools.outbound.ClientSession", return_value=client_cm
+    ):
         out = await _run_web_fetch("http://8.8.8.8/start", _STRICT_EGRESS)
 
     assert out["data"] == "hello world"
@@ -279,7 +297,9 @@ async def test_run_web_fetch_truncates_large_body_to_byte_cap(monkeypatch):
     res_ok = _aiohttp_response(200, url="http://8.8.8.8/big", body=huge)
     client_cm, _ = _aiohttp_client_session_patch(res_ok)
     monkeypatch.setattr(web_tool_constants, "_MAX_WEB_FETCH_RESPONSE_BYTES", 100)
-    with patch("api.web_tools.outbound.ClientSession", return_value=client_cm):
+    with patch(
+        "free_claude_code.api.web_tools.outbound.ClientSession", return_value=client_cm
+    ):
         out = await _run_web_fetch("http://8.8.8.8/big", _STRICT_EGRESS)
 
     assert len(out["data"]) <= 100
@@ -296,7 +316,10 @@ async def test_run_web_fetch_redirect_to_blocked_host_raises():
     )
     client_cm, session = _aiohttp_client_session_patch(res_redirect)
     with (
-        patch("api.web_tools.outbound.ClientSession", return_value=client_cm),
+        patch(
+            "free_claude_code.api.web_tools.outbound.ClientSession",
+            return_value=client_cm,
+        ),
         pytest.raises(WebFetchEgressViolation),
     ):
         await _run_web_fetch("http://8.8.8.8/start", _STRICT_EGRESS)
@@ -309,7 +332,10 @@ async def test_run_web_fetch_redirect_without_location_raises():
     res_bad = _aiohttp_response(302, url="http://8.8.8.8/here", body=b"")
     client_cm, _ = _aiohttp_client_session_patch(res_bad)
     with (
-        patch("api.web_tools.outbound.ClientSession", return_value=client_cm),
+        patch(
+            "free_claude_code.api.web_tools.outbound.ClientSession",
+            return_value=client_cm,
+        ),
         pytest.raises(WebFetchEgressViolation, match="missing Location"),
     ):
         await _run_web_fetch("http://8.8.8.8/here", _STRICT_EGRESS)
@@ -321,8 +347,11 @@ async def test_run_web_fetch_excess_redirects_raises():
     res2 = _aiohttp_response(302, url="http://8.8.8.8/b", location="/c", body=b"")
     client_cm, _ = _aiohttp_client_session_patch(res1, res2)
     with (
-        patch("api.web_tools.constants._MAX_WEB_FETCH_REDIRECTS", 1),
-        patch("api.web_tools.outbound.ClientSession", return_value=client_cm),
+        patch("free_claude_code.api.web_tools.constants._MAX_WEB_FETCH_REDIRECTS", 1),
+        patch(
+            "free_claude_code.api.web_tools.outbound.ClientSession",
+            return_value=client_cm,
+        ),
         pytest.raises(WebFetchEgressViolation, match="exceeded maximum redirects"),
     ):
         await _run_web_fetch("http://8.8.8.8/a", _STRICT_EGRESS)
@@ -334,7 +363,9 @@ async def test_streams_web_search_server_tool_result(monkeypatch):
         assert query == "DeepSeek V4 model release 2026"
         return [{"title": "DeepSeek V4 Released", "url": "https://example.com/v4"}]
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_search", fake_search)
+    monkeypatch.setattr(
+        "free_claude_code.api.web_tools.outbound._run_web_search", fake_search
+    )
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
         max_tokens=100,
@@ -394,17 +425,24 @@ async def test_service_streams_forced_web_search_by_default(monkeypatch):
     async def fake_search(_query: str) -> list[dict[str, str]]:
         return [{"title": "DeepSeek V4 Released", "url": "https://example.com/v4"}]
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_search", fake_search)
+    monkeypatch.setattr(
+        "free_claude_code.api.web_tools.outbound._run_web_search", fake_search
+    )
     settings = Settings.model_validate({"ENABLE_WEB_SERVER_TOOLS": True})
-    provider_getter = MagicMock()
+    provider_resolver = MagicMock()
     service = MessagesHandler(
         settings,
-        provider_getter=provider_getter,
-        model_router=FixedProviderModelRouter(settings, _OPENAI_CHAT_PROVIDER_IDS[0]),
+        provider_resolver=provider_resolver,
+        model_router=FixedProviderModelRouter(
+            settings,
+            _PROVIDER_IDS[0],
+            provider_model="upstream-model",
+        ),
     )
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
         max_tokens=100,
+        stream=True,
         messages=[Message(role="user", content="Search for DeepSeek V4")],
         tools=[Tool(name="web_search", type="web_search_20250305")],
         tool_choice={"type": "tool", "name": "web_search"},
@@ -417,7 +455,13 @@ async def test_service_streams_forced_web_search_by_default(monkeypatch):
     raw = await _streaming_body_text(response)
     assert "event: message_start" in raw
     assert "DeepSeek V4 Released" in raw
-    provider_getter.assert_not_called()
+    message_start = next(
+        event.data["message"]
+        for event in parse_sse_text(raw)
+        if event.event == "message_start"
+    )
+    assert message_start["model"] == request.model
+    provider_resolver.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -425,13 +469,15 @@ async def test_service_aggregates_forced_web_search_when_stream_false(monkeypatc
     async def fake_search(_query: str) -> list[dict[str, str]]:
         return [{"title": "DeepSeek V4 Released", "url": "https://example.com/v4"}]
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_search", fake_search)
+    monkeypatch.setattr(
+        "free_claude_code.api.web_tools.outbound._run_web_search", fake_search
+    )
     settings = Settings.model_validate({"ENABLE_WEB_SERVER_TOOLS": True})
-    provider_getter = MagicMock()
+    provider_resolver = MagicMock()
     service = MessagesHandler(
         settings,
-        provider_getter=provider_getter,
-        model_router=FixedProviderModelRouter(settings, _OPENAI_CHAT_PROVIDER_IDS[0]),
+        provider_resolver=provider_resolver,
+        model_router=FixedProviderModelRouter(settings, _PROVIDER_IDS[0]),
     )
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
@@ -455,7 +501,7 @@ async def test_service_aggregates_forced_web_search_when_stream_false(monkeypatc
     assert body["content"][1]["content"][0]["url"] == "https://example.com/v4"
     assert "DeepSeek V4 Released" in body["content"][2]["text"]
     assert body["usage"]["server_tool_use"] == {"web_search_requests": 1}
-    provider_getter.assert_not_called()
+    provider_resolver.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -472,7 +518,9 @@ async def test_forced_web_fetch_ignores_stale_url_from_prior_user_turns(monkeypa
             "data": "x",
         }
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_fetch", fake_fetch)
+    monkeypatch.setattr(
+        "free_claude_code.api.web_tools.outbound._run_web_fetch", fake_fetch
+    )
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
         max_tokens=100,
@@ -512,13 +560,15 @@ async def test_service_aggregates_forced_web_fetch_when_stream_false(monkeypatch
             "data": "Article body",
         }
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_fetch", fake_fetch)
+    monkeypatch.setattr(
+        "free_claude_code.api.web_tools.outbound._run_web_fetch", fake_fetch
+    )
     settings = Settings.model_validate({"ENABLE_WEB_SERVER_TOOLS": True})
-    provider_getter = MagicMock()
+    provider_resolver = MagicMock()
     service = MessagesHandler(
         settings,
-        provider_getter=provider_getter,
-        model_router=FixedProviderModelRouter(settings, _OPENAI_CHAT_PROVIDER_IDS[0]),
+        provider_resolver=provider_resolver,
+        model_router=FixedProviderModelRouter(settings, _PROVIDER_IDS[0]),
     )
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
@@ -542,7 +592,7 @@ async def test_service_aggregates_forced_web_fetch_when_stream_false(monkeypatch
     assert body["content"][1]["content"]["content"]["title"] == "Example Article"
     assert body["content"][2]["text"] == "Article body"
     assert body["usage"]["server_tool_use"] == {"web_fetch_requests": 1}
-    provider_getter.assert_not_called()
+    provider_resolver.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -556,7 +606,9 @@ async def test_streams_web_fetch_server_tool_result(monkeypatch):
             "data": "Article body",
         }
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_fetch", fake_fetch)
+    monkeypatch.setattr(
+        "free_claude_code.api.web_tools.outbound._run_web_fetch", fake_fetch
+    )
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
         max_tokens=100,
@@ -610,7 +662,7 @@ async def test_streams_web_fetch_error_summary_generic_by_default(monkeypatch):
     async def boom(_url: str, _egress: WebFetchEgressPolicy) -> dict[str, str]:
         raise ValueError(secret)
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_fetch", boom)
+    monkeypatch.setattr("free_claude_code.api.web_tools.outbound._run_web_fetch", boom)
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
         max_tokens=100,
@@ -624,7 +676,7 @@ async def test_streams_web_fetch_error_summary_generic_by_default(monkeypatch):
         tool_choice={"type": "tool", "name": "web_fetch"},
     )
 
-    with patch("api.web_tools.outbound.logger.warning") as log_warn:
+    with patch("free_claude_code.api.web_tools.outbound.logger.warning") as log_warn:
         raw = "".join(
             [
                 event
@@ -668,7 +720,7 @@ async def test_streams_web_fetch_error_summary_verbose_includes_exception_class(
     async def boom(_url: str, _egress: WebFetchEgressPolicy) -> dict[str, str]:
         raise OSError(5, "oops")
 
-    monkeypatch.setattr("api.web_tools.outbound._run_web_fetch", boom)
+    monkeypatch.setattr("free_claude_code.api.web_tools.outbound._run_web_fetch", boom)
     request = MessagesRequest(
         model="claude-haiku-4-5-20251001",
         max_tokens=100,
@@ -723,14 +775,14 @@ async def test_drain_response_body_capped_stops_after_first_chunk_when_oversized
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider_id", _OPENAI_CHAT_PROVIDER_IDS)
-async def test_service_rejects_listed_server_tools_on_openai_chat(
+@pytest.mark.parametrize("provider_id", _PROVIDER_IDS)
+async def test_service_rejects_listed_server_tools_for_every_provider(
     provider_id: str,
 ) -> None:
     settings = Settings()
     service = MessagesHandler(
         settings,
-        provider_getter=lambda _: MagicMock(),
+        provider_resolver=lambda _: MagicMock(),
         model_router=FixedProviderModelRouter(settings, provider_id),
     )
     request = MessagesRequest(
@@ -739,64 +791,5 @@ async def test_service_rejects_listed_server_tools_on_openai_chat(
         messages=[Message(role="user", content="q")],
         tools=[Tool(name="web_search", type="web_search_20250305")],
     )
-    with pytest.raises(InvalidRequestError, match="OpenAI Chat upstreams"):
+    with pytest.raises(InvalidRequestError, match="cannot pass listed Anthropic"):
         await service.create(request)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("provider_id", _ANTHROPIC_MESSAGES_PROVIDER_IDS)
-async def test_listed_server_tools_routed_on_anthropic_messages_providers(
-    provider_id: str,
-) -> None:
-    """Native Anthropic transports may receive listed server tool definitions."""
-    settings = Settings()
-
-    async def fake_stream(*_a, **_k):
-        yield 'event: message_start\ndata: {"type":"message_start"}\n\n'
-        yield 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-
-    mock_provider = MagicMock()
-    mock_provider.stream_response = fake_stream
-    service = MessagesHandler(
-        settings,
-        provider_getter=lambda _: mock_provider,
-        model_router=FixedProviderModelRouter(settings, provider_id),
-    )
-    request = MessagesRequest(
-        model="m",
-        max_tokens=20,
-        messages=[Message(role="user", content="q")],
-        tools=[Tool(name="web_search", type="web_search_20250305")],
-    )
-    await service.create(request)
-    mock_provider.preflight_stream.assert_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("provider_id", _ANTHROPIC_MESSAGES_PROVIDER_IDS)
-async def test_forced_server_tools_routed_on_anthropic_messages_providers_when_local_disabled(
-    provider_id: str,
-) -> None:
-    """Native Anthropic transports may receive forced server tools when local tools are off."""
-    settings = Settings()
-
-    async def fake_stream(*_a, **_k):
-        yield 'event: message_start\ndata: {"type":"message_start"}\n\n'
-        yield 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-
-    mock_provider = MagicMock()
-    mock_provider.stream_response = fake_stream
-    service = MessagesHandler(
-        settings,
-        provider_getter=lambda _: mock_provider,
-        model_router=FixedProviderModelRouter(settings, provider_id),
-    )
-    request = MessagesRequest(
-        model="m",
-        max_tokens=20,
-        messages=[Message(role="user", content="q")],
-        tools=[Tool(name="web_search", type="web_search_20250305")],
-        tool_choice={"type": "tool", "name": "web_search"},
-    )
-    await service.create(request)
-    mock_provider.preflight_stream.assert_called()

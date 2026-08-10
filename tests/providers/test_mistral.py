@@ -1,6 +1,5 @@
 """Tests for Mistral La Plateforme provider."""
 
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,49 +7,20 @@ import openai
 import pytest
 from httpx import Request, Response
 
-from providers.base import ProviderConfig
-from providers.mistral import MISTRAL_DEFAULT_BASE, MistralProvider
+from free_claude_code.config.provider_catalog import MISTRAL_DEFAULT_BASE
+from free_claude_code.core.failures import ExecutionFailure
+from free_claude_code.providers.base import ProviderConfig
+from free_claude_code.providers.mistral import MistralProvider
+from tests.providers.request_factory import make_messages_request
+from tests.providers.support import (
+    REASONING_OFF,
+    immediate_admission,
+    reasoning_for,
+)
 
 
-class MockMessage:
-    def __init__(self, role, content, reasoning_content=None):
-        self.role = role
-        self.content = content
-        self.reasoning_content = reasoning_content
-
-
-class MockBlock:
-    def __init__(self, **kwargs):
-        for key, value in kwargs.items():
-            setattr(self, key, value)
-
-
-class MockTool:
-    def __init__(self):
-        self.name = "echo"
-        self.description = "Echo a value"
-        self.input_schema = {
-            "type": "object",
-            "properties": {"value": {"type": "string"}},
-            "required": ["value"],
-        }
-
-
-class MockRequest:
-    def __init__(self, **kwargs):
-        self.model = "devstral-small-latest"
-        self.messages = [MockMessage("user", "Hello")]
-        self.max_tokens = 100
-        self.temperature = 0.5
-        self.top_p = 0.9
-        self.system = "System prompt"
-        self.stop_sequences = None
-        self.tools = []
-        self.tool_choice = None
-        self.thinking = MagicMock()
-        self.thinking.enabled = True
-        for key, value in kwargs.items():
-            setattr(self, key, value)
+def make_request(**overrides):
+    return make_messages_request("devstral-small-latest", **overrides)
 
 
 @pytest.fixture
@@ -60,38 +30,20 @@ def mistral_config():
         base_url=MISTRAL_DEFAULT_BASE,
         rate_limit=10,
         rate_window=60,
-        enable_thinking=True,
     )
-
-
-@pytest.fixture(autouse=True)
-def mock_rate_limiter():
-    """Mock the global rate limiter to prevent waiting."""
-
-    @asynccontextmanager
-    async def _slot():
-        yield
-
-    with patch("providers.transports.openai_chat.transport.GlobalRateLimiter") as mock:
-        instance = mock.get_scoped_instance.return_value
-
-        async def _passthrough(fn, *args, **kwargs):
-            return await fn(*args, **kwargs)
-
-        instance.execute_with_retry = AsyncMock(side_effect=_passthrough)
-        instance.concurrency_slot.side_effect = _slot
-        yield instance
 
 
 @pytest.fixture
 def mistral_provider(mistral_config):
-    return MistralProvider(mistral_config)
+    return MistralProvider(mistral_config, admission=immediate_admission())
 
 
 def test_init(mistral_config):
     """Test provider initialization."""
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI") as mock_openai:
-        provider = MistralProvider(mistral_config)
+    with patch(
+        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI"
+    ) as mock_openai:
+        provider = MistralProvider(mistral_config, admission=immediate_admission())
         assert provider._api_key == "test_mistral_key"
         assert provider._base_url == MISTRAL_DEFAULT_BASE
         mock_openai.assert_called_once()
@@ -103,8 +55,8 @@ def test_default_base_url():
 
 def test_build_request_body_basic(mistral_provider):
     """Basic request body conversion works for Mistral."""
-    req = MockRequest()
-    body = mistral_provider._build_request_body(req)
+    req = make_request()
+    body = mistral_provider._build_request_body(req, reasoning=reasoning_for(req))
 
     assert body["model"] == "devstral-small-latest"
     assert body["messages"][0]["role"] == "system"
@@ -114,26 +66,36 @@ def test_build_request_body_basic(mistral_provider):
 def test_build_request_body_replays_prior_thinking_as_mistral_chunks(
     mistral_provider,
 ):
-    req = MockRequest(
+    req = make_request(
         system=None,
         messages=[
-            MockMessage(
-                "assistant",
-                [
-                    MockBlock(type="thinking", thinking="Need the tool."),
-                    MockBlock(type="text", text="Calling the tool."),
-                    MockBlock(
-                        type="tool_use",
-                        id="toolu_1",
-                        name="echo",
-                        input={"value": "x"},
-                    ),
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Need the tool."},
+                    {"type": "text", "text": "Calling the tool."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "echo",
+                        "input": {"value": "x"},
+                    },
                 ],
-            )
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "result",
+                    }
+                ],
+            },
         ],
     )
 
-    body = mistral_provider._build_request_body(req)
+    body = mistral_provider._build_request_body(req, reasoning=reasoning_for(req))
 
     assistant = body["messages"][0]
     assert "reasoning_content" not in assistant
@@ -148,13 +110,23 @@ def test_build_request_body_replays_prior_thinking_as_mistral_chunks(
 
 
 def test_build_request_body_preserves_tools_tool_choice_and_params(mistral_provider):
-    req = MockRequest(
-        tools=[MockTool()],
+    req = make_request(
+        tools=[
+            {
+                "name": "echo",
+                "description": "Echo a value",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"value": {"type": "string"}},
+                    "required": ["value"],
+                },
+            }
+        ],
         tool_choice={"type": "tool", "name": "echo"},
         stop_sequences=["STOP"],
     )
 
-    body = mistral_provider._build_request_body(req)
+    body = mistral_provider._build_request_body(req, reasoning=reasoning_for(req))
 
     assert body["max_tokens"] == 100
     assert body["temperature"] == 0.5
@@ -164,57 +136,62 @@ def test_build_request_body_preserves_tools_tool_choice_and_params(mistral_provi
     assert body["tool_choice"] == {"type": "function", "function": {"name": "echo"}}
 
 
-def test_build_request_body_global_disable_blocks_reasoning_mapping():
-    """Global disable disables reasoning replay in the converter."""
+def test_build_request_body_reasoning_off_uses_native_none():
     provider = MistralProvider(
         ProviderConfig(
             api_key="test_mistral_key",
             base_url=MISTRAL_DEFAULT_BASE,
             rate_limit=10,
             rate_window=60,
-            enable_thinking=False,
-        )
+        ),
+        admission=immediate_admission(),
     )
-    req = MockRequest()
-    body = provider._build_request_body(req)
+    req = make_request()
+    body = provider._build_request_body(req, reasoning=REASONING_OFF)
 
-    assert "reasoning_effort" not in body
+    assert body["reasoning_effort"] == "none"
     assert all("reasoning_content" not in m for m in body.get("messages", []))
 
 
-def test_build_request_body_thinking_disabled_strips_prior_mistral_thinking():
+def test_reasoning_off_keeps_replay_separate_from_new_turn_compute():
     provider = MistralProvider(
         ProviderConfig(
             api_key="test_mistral_key",
             base_url=MISTRAL_DEFAULT_BASE,
             rate_limit=10,
             rate_window=60,
-            enable_thinking=False,
-        )
+        ),
+        admission=immediate_admission(),
     )
-    req = MockRequest(
+    req = make_request(
         system=None,
         messages=[
-            MockMessage(
-                "assistant",
-                [
-                    MockBlock(type="thinking", thinking="Hidden."),
-                    MockBlock(type="text", text="Visible."),
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Hidden."},
+                    {"type": "text", "text": "Visible."},
                 ],
-            )
+            },
         ],
     )
 
-    body = provider._build_request_body(req)
+    body = provider._build_request_body(req, reasoning=REASONING_OFF)
 
-    assert "reasoning_effort" not in body
-    assert body["messages"][0]["content"] == "Visible."
+    assert body["reasoning_effort"] == "none"
+    assert body["messages"][0]["content"] == [
+        {
+            "type": "thinking",
+            "thinking": [{"type": "text", "text": "Hidden."}],
+        },
+        {"type": "text", "text": "Visible."},
+    ]
 
 
 @pytest.mark.asyncio
 async def test_stream_response_text(mistral_provider):
     """Text content deltas are emitted as text blocks."""
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = MagicMock()
     mock_chunk.choices = [
@@ -247,7 +224,7 @@ async def test_stream_response_text(mistral_provider):
 @pytest.mark.asyncio
 async def test_stream_response_reasoning_content(mistral_provider):
     """reasoning_content deltas are emitted as thinking blocks."""
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = MagicMock()
     mock_chunk.choices = [
@@ -279,7 +256,7 @@ async def test_stream_response_reasoning_content(mistral_provider):
 
 @pytest.mark.asyncio
 async def test_stream_response_native_mistral_thinking_chunk(mistral_provider):
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = MagicMock()
     mock_chunk.choices = [
@@ -316,7 +293,7 @@ async def test_stream_response_native_mistral_thinking_chunk(mistral_provider):
 
 @pytest.mark.asyncio
 async def test_stream_response_native_mistral_text_chunk(mistral_provider):
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = MagicMock()
     mock_chunk.choices = [
@@ -348,7 +325,7 @@ async def test_stream_response_native_mistral_text_chunk(mistral_provider):
 async def test_stream_response_preserves_native_thinking_and_string_text(
     mistral_provider,
 ):
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = SimpleNamespace(
         choices=[
@@ -360,7 +337,7 @@ async def test_stream_response_preserves_native_thinking_and_string_text(
                     tool_calls=None,
                 ),
                 finish_reason="stop",
-            )
+            ),
         ],
         usage=MagicMock(completion_tokens=2, prompt_tokens=10),
     )
@@ -386,7 +363,7 @@ async def test_stream_response_preserves_native_thinking_and_string_text(
 async def test_stream_response_preserves_native_reasoning_and_string_text(
     mistral_provider,
 ):
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = SimpleNamespace(
         choices=[
@@ -422,7 +399,7 @@ async def test_stream_response_preserves_native_reasoning_and_string_text(
 async def test_stream_response_preserves_mixed_native_content_array(
     mistral_provider,
 ):
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = MagicMock()
     mock_chunk.choices = [
@@ -462,7 +439,7 @@ async def test_stream_response_preserves_mixed_native_content_array(
 async def test_stream_response_suppresses_native_mistral_thinking_when_disabled(
     mistral_provider,
 ):
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = MagicMock()
     mock_chunk.choices = [
@@ -494,7 +471,7 @@ async def test_stream_response_suppresses_native_mistral_thinking_when_disabled(
         events = [
             event
             async for event in mistral_provider.stream_response(
-                req, thinking_enabled=False
+                req, reasoning=REASONING_OFF
             )
         ]
 
@@ -507,21 +484,31 @@ async def test_stream_response_suppresses_native_mistral_thinking_when_disabled(
 async def test_stream_response_retries_without_mistral_reasoning_on_rejection(
     mistral_provider,
 ):
-    req = MockRequest(
+    req = make_request(
         system=None,
         messages=[
-            MockMessage(
-                "assistant",
-                [
-                    MockBlock(type="thinking", thinking="Need the tool."),
-                    MockBlock(
-                        type="tool_use",
-                        id="toolu_reasoning",
-                        name="echo",
-                        input={"value": "FCC_TOOL"},
-                    ),
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Need the tool."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_reasoning",
+                        "name": "echo",
+                        "input": {"value": "FCC_TOOL"},
+                    },
                 ],
-            )
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_reasoning",
+                        "content": "result",
+                    }
+                ],
+            },
         ],
     )
 
@@ -546,7 +533,12 @@ async def test_stream_response_retries_without_mistral_reasoning_on_rejection(
     ) as mock_create:
         mock_create.side_effect = [error, mock_stream()]
 
-        events = [e async for e in mistral_provider.stream_response(req)]
+        events = [
+            e
+            async for e in mistral_provider.stream_response(
+                req, reasoning=reasoning_for(req)
+            )
+        ]
 
     assert mock_create.await_count == 2
     first_call = mock_create.await_args_list[0].kwargs
@@ -564,22 +556,32 @@ async def test_stream_response_retries_without_mistral_reasoning_on_rejection(
 async def test_stream_response_reasoning_retry_preserves_visible_text_and_tools(
     mistral_provider,
 ):
-    req = MockRequest(
+    req = make_request(
         system=None,
         messages=[
-            MockMessage(
-                "assistant",
-                [
-                    MockBlock(type="thinking", thinking="Need the tool."),
-                    MockBlock(type="text", text="Visible history."),
-                    MockBlock(
-                        type="tool_use",
-                        id="toolu_reasoning",
-                        name="echo",
-                        input={"value": "FCC_TOOL"},
-                    ),
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Need the tool."},
+                    {"type": "text", "text": "Visible history."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_reasoning",
+                        "name": "echo",
+                        "input": {"value": "FCC_TOOL"},
+                    },
                 ],
-            )
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_reasoning",
+                        "content": "result",
+                    }
+                ],
+            },
         ],
     )
 
@@ -602,7 +604,12 @@ async def test_stream_response_reasoning_retry_preserves_visible_text_and_tools(
     ) as mock_create:
         mock_create.side_effect = [error, mock_stream()]
 
-        events = [e async for e in mistral_provider.stream_response(req)]
+        events = [
+            e
+            async for e in mistral_provider.stream_response(
+                req, reasoning=reasoning_for(req)
+            )
+        ]
 
     second_call = mock_create.await_args_list[1].kwargs
     assert second_call["messages"][0]["content"] == "Visible history."
@@ -614,7 +621,7 @@ async def test_stream_response_reasoning_retry_preserves_visible_text_and_tools(
 async def test_stream_response_retries_on_mistral_422_reasoning_rejection(
     mistral_provider,
 ):
-    req = MockRequest()
+    req = make_request()
 
     mock_chunk = MagicMock()
     mock_chunk.choices = [
@@ -639,7 +646,12 @@ async def test_stream_response_retries_on_mistral_422_reasoning_rejection(
     ) as mock_create:
         mock_create.side_effect = [error, mock_stream()]
 
-        events = [e async for e in mistral_provider.stream_response(req)]
+        events = [
+            e
+            async for e in mistral_provider.stream_response(
+                req, reasoning=reasoning_for(req)
+            )
+        ]
 
     assert mock_create.await_count == 2
     assert "reasoning_effort" not in mock_create.await_args_list[1].kwargs
@@ -650,16 +662,16 @@ async def test_stream_response_retries_on_mistral_422_reasoning_rejection(
 async def test_stream_response_retries_when_model_disables_reasoning_input(
     mistral_provider,
 ):
-    req = MockRequest(
+    req = make_request(
         system=None,
         messages=[
-            MockMessage(
-                "assistant",
-                [
-                    MockBlock(type="thinking", thinking="Need context."),
-                    MockBlock(type="text", text="Visible history."),
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Need context."},
+                    {"type": "text", "text": "Visible history."},
                 ],
-            )
+            }
         ],
     )
 
@@ -702,7 +714,7 @@ async def test_stream_response_retries_when_model_disables_reasoning_input(
 
 @pytest.mark.asyncio
 async def test_stream_response_unrelated_bad_request_does_not_retry(mistral_provider):
-    req = MockRequest()
+    req = make_request()
     error = _make_bad_request_error("Unsupported field: top_k")
 
     with patch.object(
@@ -710,17 +722,18 @@ async def test_stream_response_unrelated_bad_request_does_not_retry(mistral_prov
     ) as mock_create:
         mock_create.side_effect = error
 
-        events = [e async for e in mistral_provider.stream_response(req)]
+        with pytest.raises(ExecutionFailure) as exc_info:
+            [e async for e in mistral_provider.stream_response(req)]
 
     assert mock_create.await_count == 1
-    assert any("message_stop" in event for event in events)
+    assert "Invalid request sent to provider" in exc_info.value.message
 
 
 @pytest.mark.asyncio
 async def test_stream_response_generic_thinking_error_does_not_retry(
     mistral_provider,
 ):
-    req = MockRequest()
+    req = make_request()
     error = _make_bad_request_error("The model was thinking, but top_k is unsupported")
 
     with patch.object(
@@ -728,10 +741,11 @@ async def test_stream_response_generic_thinking_error_does_not_retry(
     ) as mock_create:
         mock_create.side_effect = error
 
-        events = [e async for e in mistral_provider.stream_response(req)]
+        with pytest.raises(ExecutionFailure) as exc_info:
+            [e async for e in mistral_provider.stream_response(req)]
 
     assert mock_create.await_count == 1
-    assert any("message_stop" in event for event in events)
+    assert "Invalid request sent to provider" in exc_info.value.message
 
 
 def test_retry_body_without_reasoning_returns_none(mistral_provider):

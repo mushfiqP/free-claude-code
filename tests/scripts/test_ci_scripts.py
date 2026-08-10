@@ -154,9 +154,6 @@ def test_ci_sh_suppression_only_does_not_require_uv() -> None:
 
 
 def test_ci_sh_is_tracked_executable() -> None:
-    if shutil.which("git") is None or not (_repo_root() / ".git").exists():
-        pytest.skip("not running inside a git checkout")
-
     result = subprocess.run(
         ["git", "ls-files", "--stage", "scripts/ci.sh"],
         cwd=_repo_root(),

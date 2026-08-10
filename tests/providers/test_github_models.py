@@ -1,19 +1,22 @@
 """Tests for GitHub Models OpenAI-compatible provider."""
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 
-from api.models.anthropic import Message, MessagesRequest
-from core.anthropic.stream_contracts import parse_sse_text
-from providers.base import ProviderConfig
-from providers.exceptions import ModelListResponseError
-from providers.github_models import GITHUB_MODELS_DEFAULT_BASE, GitHubModelsProvider
-from providers.github_models.client import GITHUB_MODELS_CATALOG_URL
+from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.config.provider_catalog import GITHUB_MODELS_DEFAULT_BASE
+from free_claude_code.core.anthropic.models import Message, MessagesRequest
+from free_claude_code.core.anthropic.stream_contracts import parse_sse_text
+from free_claude_code.providers.base import ProviderConfig
+from free_claude_code.providers.github_models import GitHubModelsProvider
+from free_claude_code.providers.github_models.client import GITHUB_MODELS_CATALOG_URL
+from free_claude_code.providers.model_listing import ModelListResponseError
+from tests.providers.support import REASONING_ON, immediate_admission
 
 
 @pytest.fixture
@@ -23,32 +26,14 @@ def github_models_config() -> ProviderConfig:
         base_url=GITHUB_MODELS_DEFAULT_BASE,
         rate_limit=10,
         rate_window=60,
-        enable_thinking=True,
     )
-
-
-@pytest.fixture(autouse=True)
-def mock_rate_limiter():
-    @asynccontextmanager
-    async def _slot():
-        yield
-
-    with patch("providers.transports.openai_chat.transport.GlobalRateLimiter") as mock:
-        instance = mock.get_scoped_instance.return_value
-
-        async def _passthrough(fn, *args, **kwargs):
-            return await fn(*args, **kwargs)
-
-        instance.execute_with_retry = AsyncMock(side_effect=_passthrough)
-        instance.concurrency_slot.side_effect = _slot
-        yield instance
 
 
 @pytest.fixture
 def github_models_provider(
     github_models_config: ProviderConfig,
 ) -> GitHubModelsProvider:
-    return GitHubModelsProvider(github_models_config)
+    return GitHubModelsProvider(github_models_config, admission=immediate_admission())
 
 
 def _request(model: str = "openai/gpt-4.1") -> MessagesRequest:
@@ -86,8 +71,12 @@ def test_default_base_url_constant() -> None:
 def test_init_uses_default_base_url_api_key_and_github_headers(
     github_models_config: ProviderConfig,
 ) -> None:
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI") as mock_openai:
-        provider = GitHubModelsProvider(github_models_config)
+    with patch(
+        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI"
+    ) as mock_openai:
+        provider = GitHubModelsProvider(
+            github_models_config, admission=immediate_admission()
+        )
 
     assert provider._api_key == "test-github-models-token"
     assert provider._base_url == GITHUB_MODELS_DEFAULT_BASE
@@ -101,12 +90,13 @@ def test_init_uses_default_base_url_api_key_and_github_headers(
 
 
 def test_init_strips_trailing_slash(github_models_config: ProviderConfig) -> None:
-    config = github_models_config.model_copy(
-        update={"base_url": f"{GITHUB_MODELS_DEFAULT_BASE}/"}
+    config = replace(
+        github_models_config,
+        base_url=f"{GITHUB_MODELS_DEFAULT_BASE}/",
     )
 
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI"):
-        provider = GitHubModelsProvider(config)
+    with patch("free_claude_code.providers.openai_chat.provider.AsyncOpenAI"):
+        provider = GitHubModelsProvider(config, admission=immediate_admission())
 
     assert provider._base_url == GITHUB_MODELS_DEFAULT_BASE
 
@@ -126,7 +116,7 @@ def test_build_request_body_uses_shared_openai_chat_policy(
 ) -> None:
     request = _request()
 
-    body = github_models_provider._build_request_body(request, thinking_enabled=True)
+    body = github_models_provider._build_request_body(request, reasoning=REASONING_ON)
 
     assert body["model"] == "openai/gpt-4.1"
     assert body["max_tokens"] == 100
@@ -158,8 +148,8 @@ async def test_lists_stream_tool_capable_models_only(
             ]
         ),
     ) as mock_get:
-        assert await github_models_provider.list_model_ids() == frozenset(
-            {"openai/gpt-4.1"}
+        assert await github_models_provider.list_model_infos() == frozenset(
+            {ProviderModelInfo("openai/gpt-4.1")}
         )
 
     mock_get.assert_awaited_once_with(
@@ -185,7 +175,7 @@ async def test_model_list_rejects_malformed_payload(
         ),
         pytest.raises(ModelListResponseError, match="top-level array"),
     ):
-        await github_models_provider.list_model_ids()
+        await github_models_provider.list_model_infos()
 
 
 @pytest.mark.asyncio
@@ -203,7 +193,7 @@ async def test_model_list_returns_empty_set_when_no_models_support_streaming_too
             ]
         ),
     ):
-        assert await github_models_provider.list_model_ids() == frozenset()
+        assert await github_models_provider.list_model_infos() == frozenset()
 
 
 @pytest.mark.asyncio

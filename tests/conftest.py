@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from config.settings import Settings
+from free_claude_code.config.settings import Settings
+from tests.providers.support import immediate_admission
 
 # Set mock environment BEFORE any imports that use Settings
 os.environ.setdefault("NVIDIA_NIM_API_KEY", "test_key")
@@ -30,7 +31,7 @@ def _isolate_from_dotenv(monkeypatch):
 
 @pytest.fixture
 def provider_config():
-    from providers.base import ProviderConfig
+    from free_claude_code.providers.base import ProviderConfig
 
     return ProviderConfig(
         api_key="test_key",
@@ -42,23 +43,27 @@ def provider_config():
 
 @pytest.fixture
 def nim_provider(provider_config):
-    from config.nim import NimSettings
-    from providers.nvidia_nim import NvidiaNimProvider
+    from free_claude_code.config.nim import NimSettings
+    from free_claude_code.providers.nvidia_nim import NvidiaNimProvider
 
-    return NvidiaNimProvider(provider_config, nim_settings=NimSettings())
+    return NvidiaNimProvider(
+        provider_config,
+        nim_settings=NimSettings(),
+        admission=immediate_admission(),
+    )
 
 
 @pytest.fixture
 def open_router_provider(provider_config):
-    from providers.open_router import OpenRouterProvider
+    from free_claude_code.providers.open_router import OpenRouterProvider
 
-    return OpenRouterProvider(provider_config)
+    return OpenRouterProvider(provider_config, admission=immediate_admission())
 
 
 @pytest.fixture
 def lmstudio_provider(provider_config):
-    from providers.base import ProviderConfig
-    from providers.lmstudio import LMStudioProvider
+    from free_claude_code.providers.base import ProviderConfig
+    from free_claude_code.providers.lmstudio import LMStudioProvider
 
     lmstudio_config = ProviderConfig(
         api_key="lm-studio",
@@ -66,13 +71,13 @@ def lmstudio_provider(provider_config):
         rate_limit=provider_config.rate_limit,
         rate_window=provider_config.rate_window,
     )
-    return LMStudioProvider(lmstudio_config)
+    return LMStudioProvider(lmstudio_config, admission=immediate_admission())
 
 
 @pytest.fixture
 def llamacpp_provider(provider_config):
-    from providers.base import ProviderConfig
-    from providers.llamacpp import LlamaCppProvider
+    from free_claude_code.providers.base import ProviderConfig
+    from free_claude_code.providers.openai_chat import create_openai_chat_provider
 
     llamacpp_config = ProviderConfig(
         api_key="llamacpp",
@@ -80,12 +85,18 @@ def llamacpp_provider(provider_config):
         rate_limit=10,
         rate_window=60,
     )
-    return LlamaCppProvider(llamacpp_config)
+    return create_openai_chat_provider(
+        "llamacpp",
+        llamacpp_config,
+        immediate_admission(),
+    )
 
 
 @pytest.fixture
 def mock_cli_session():
-    from messaging.managed_protocols import ManagedClaudeSessionProtocol
+    from free_claude_code.messaging.managed_protocols import (
+        ManagedClaudeSessionProtocol,
+    )
 
     session = MagicMock(spec=ManagedClaudeSessionProtocol)
     session.start_task = MagicMock()  # This will return an async generator
@@ -95,7 +106,9 @@ def mock_cli_session():
 
 @pytest.fixture
 def mock_cli_manager():
-    from messaging.managed_protocols import ManagedClaudeSessionManagerProtocol
+    from free_claude_code.messaging.managed_protocols import (
+        ManagedClaudeSessionManagerProtocol,
+    )
 
     manager = MagicMock(spec=ManagedClaudeSessionManagerProtocol)
     manager.get_or_create_session = AsyncMock()
@@ -108,7 +121,7 @@ def mock_cli_manager():
 
 @pytest.fixture
 def mock_platform():
-    from messaging.platforms.ports import OutboundMessenger
+    from free_claude_code.messaging.platforms.ports import OutboundMessenger
 
     platform = MagicMock(spec=OutboundMessenger)
     platform.send_message = AsyncMock(return_value="msg_123")
@@ -118,6 +131,8 @@ def mock_platform():
     platform.queue_edit_message = AsyncMock()
     platform.queue_delete_messages = AsyncMock()
     platform.cancel_pending_voice = AsyncMock(return_value=None)
+    platform.cancel_all_pending_voices = AsyncMock(return_value=())
+    platform.cancel_pending_voices_in_scope = AsyncMock(return_value=())
 
     def _fire_and_forget(task):
         if asyncio.iscoroutine(task):
@@ -131,15 +146,16 @@ def mock_platform():
 
 @pytest.fixture
 def mock_session_store():
-    from messaging.session import SessionStore
+    from free_claude_code.messaging.session import SessionStore
 
     store = MagicMock(spec=SessionStore)
     store.save_tree = MagicMock()
     store.get_tree = MagicMock(return_value=None)
     store.register_node = MagicMock()
-    store.clear_all = MagicMock()
     store.record_message_id = MagicMock()
-    store.get_message_ids_for_chat = MagicMock(return_value=[])
+    store.get_tracked_message_ids_for_chat = MagicMock(return_value=[])
+    store.forget_tracked_message_ids = MagicMock()
+    store.clear_scope = MagicMock()
     return store
 
 
@@ -162,7 +178,7 @@ def incoming_message_factory():
     )
 
     def _create(**kwargs):
-        from messaging.models import IncomingMessage
+        from free_claude_code.messaging.models import IncomingMessage
 
         defaults: dict[str, Any] = {
             "text": "hello",

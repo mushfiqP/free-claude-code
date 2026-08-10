@@ -1,13 +1,23 @@
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
-from api.admin_config.values import MASKED_SECRET
-from api.admin_urls import local_admin_url
-from api.app import create_app
-from config.settings import Settings
+from free_claude_code.application.connected_accounts import (
+    ConnectedAccountLoginMode,
+    ConnectedAccountState,
+    ConnectedAccountStatus,
+)
+from free_claude_code.application.model_metadata import (
+    ProviderModelInfo,
+    ProviderModelRefreshResult,
+)
+from free_claude_code.config.admin.values import MASKED_SECRET
+from free_claude_code.config.server_urls import local_admin_url
+from free_claude_code.config.settings import Settings
+from tests.api.support import create_test_app, provider_manager_for_app
 
 
 def _local_client(app):
@@ -24,7 +34,12 @@ def _clear_process_config(monkeypatch) -> None:
     for key in (
         "MODEL",
         "NVIDIA_NIM_API_KEY",
+        "HUGGINGFACE_API_KEY",
         "OPENROUTER_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "BEDROCK_BASE_URL",
+        "BEDROCK_PROXY",
+        "OLLAMA_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "TELEGRAM_PROXY_URL",
         "FCC_ENV_FILE",
@@ -34,6 +49,9 @@ def _clear_process_config(monkeypatch) -> None:
         "SAMBANOVA_API_KEY",
         "HOST",
         "PORT",
+        "FCC_OPEN_BROWSER",
+        "VOICE_NOTE_ENABLED",
+        "WHISPER_DEVICE",
         "LOG_FILE",
         "ZAI_BASE_URL",
         "CLAUDE_WORKSPACE",
@@ -44,16 +62,220 @@ def _clear_process_config(monkeypatch) -> None:
 
 def test_admin_page_is_loopback_only(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     assert _local_client(app).get("/admin").status_code == 200
     remote_client = TestClient(app, client=("203.0.113.10", 50000))
     assert remote_client.get("/admin").status_code == 403
 
 
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/admin",
+        "/admin/assets/admin.css",
+        "/admin/assets/admin.js",
+        "/admin/api/config",
+    ),
+)
+def test_admin_responses_are_never_cached(monkeypatch, tmp_path, path):
+    _set_home(monkeypatch, tmp_path)
+    response = _local_client(create_test_app()).get(path)
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("path", "client_host", "expected_status"),
+    (
+        ("/admin", "203.0.113.10", 403),
+        ("/admin/assets/missing.js", "127.0.0.1", 404),
+    ),
+)
+def test_admin_http_errors_are_never_cached(
+    monkeypatch,
+    tmp_path,
+    path,
+    client_host,
+    expected_status,
+):
+    _set_home(monkeypatch, tmp_path)
+    client = TestClient(create_test_app(), client=(client_host, 50000))
+
+    response = client.get(path)
+
+    assert response.status_code == expected_status
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_admin_validation_errors_are_never_cached(monkeypatch, tmp_path):
+    _set_home(monkeypatch, tmp_path)
+
+    response = _local_client(create_test_app()).post(
+        "/admin/api/config/validate",
+        content="{",
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_admin_unexpected_errors_are_never_cached(monkeypatch, tmp_path):
+    _set_home(monkeypatch, tmp_path)
+    client = TestClient(
+        create_test_app(),
+        client=("127.0.0.1", 50000),
+        raise_server_exceptions=False,
+    )
+
+    with patch(
+        "free_claude_code.api.admin_routes.load_config_response",
+        side_effect=RuntimeError("test error"),
+    ):
+        response = client.get("/admin/api/config")
+
+    assert response.status_code == 500
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_admin_cache_policy_does_not_match_similar_public_paths(monkeypatch, tmp_path):
+    _set_home(monkeypatch, tmp_path)
+
+    response = _local_client(create_test_app()).get("/administrator")
+
+    assert response.status_code == 404
+    assert "cache-control" not in response.headers
+
+
+def test_admin_api_fetches_bypass_browser_cache():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'cache: "no-store"' in script
+
+
+def test_admin_connected_account_login_preopens_sign_in_window():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'window.open("about:blank", "_blank")' in script
+    assert "popup.location.replace(target)" in script
+    assert "if (popup) popup.close()" in script
+    assert '"Reconnect"' in script
+    assert '"Copy code"' in script
+    assert "Restart your agent to refresh its model picker." in script
+    assert 'window.confirm("Disconnect this ChatGPT account from FCC?")' in script
+
+
+class _FakeConnectedAccount:
+    def __init__(self) -> None:
+        self.connected = False
+        self.revision = 0
+        self.cancelled = False
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def status(self) -> ConnectedAccountStatus:
+        return ConnectedAccountStatus(
+            provider_id="openai",
+            state=(
+                ConnectedAccountState.CONNECTED
+                if self.connected
+                else ConnectedAccountState.DISCONNECTED
+            ),
+            connected=self.connected,
+            revision=self.revision,
+            email="safe@example.com" if self.connected else None,
+        )
+
+    async def start_login(
+        self, mode: ConnectedAccountLoginMode
+    ) -> ConnectedAccountStatus:
+        return ConnectedAccountStatus(
+            provider_id="openai",
+            state=ConnectedAccountState.CONNECTING,
+            connected=False,
+            revision=self.revision,
+            attempt_id="login_safe",
+            mode=mode,
+            authorization_url="https://auth.openai.com/safe",
+        )
+
+    async def cancel_login(self) -> ConnectedAccountStatus:
+        self.cancelled = True
+        return self.status()
+
+    async def disconnect(self) -> ConnectedAccountStatus:
+        self.connected = False
+        self.revision += 1
+        return self.status()
+
+    async def close(self) -> None:
+        return None
+
+
+def test_admin_connected_account_routes_are_safe_loopback_only_and_uncached(
+    monkeypatch, tmp_path
+):
+    _set_home(monkeypatch, tmp_path)
+    account = _FakeConnectedAccount()
+    app = create_test_app(connected_accounts={"openai": account})
+    client = _local_client(app)
+
+    status_response = client.get("/admin/api/providers/openai/auth")
+    login_response = client.post(
+        "/admin/api/providers/openai/auth/login",
+        json={"mode": "browser"},
+    )
+    cancel_response = client.post("/admin/api/providers/openai/auth/cancel")
+
+    assert status_response.status_code == 200
+    assert status_response.headers["cache-control"] == "no-store"
+    assert status_response.json()["state"] == "disconnected"
+    assert login_response.status_code == 200
+    assert login_response.json() == {
+        "provider_id": "openai",
+        "state": "connecting",
+        "connected": False,
+        "revision": 0,
+        "attempt_id": "login_safe",
+        "mode": "browser",
+        "authorization_url": "https://auth.openai.com/safe",
+    }
+    assert "token" not in login_response.text.lower()
+    assert cancel_response.status_code == 200
+    assert account.cancelled is True
+    remote = TestClient(app, client=("203.0.113.10", 50000))
+    assert remote.get("/admin/api/providers/openai/auth").status_code == 403
+
+
+def test_admin_rejects_auth_routes_for_non_connected_provider(monkeypatch, tmp_path):
+    _set_home(monkeypatch, tmp_path)
+
+    response = _local_client(create_test_app()).get(
+        "/admin/api/providers/nvidia_nim/auth"
+    )
+
+    assert response.status_code == 404
+
+
+def test_admin_provider_cards_support_non_key_configuration():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert '"missing_config"' in script
+    assert ": provider.configuration;" in script
+
+
 def test_admin_page_no_longer_renders_generated_env_panel(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).get("/admin")
 
@@ -64,7 +286,7 @@ def test_admin_page_no_longer_renders_generated_env_panel(monkeypatch, tmp_path)
 
 def test_admin_page_no_longer_renders_global_status_header(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).get("/admin")
 
@@ -75,7 +297,9 @@ def test_admin_page_no_longer_renders_global_status_header(monkeypatch, tmp_path
 
 
 def test_admin_static_no_longer_fetches_global_status_header():
-    script = Path("api/admin_static/admin.js").read_text(encoding="utf-8")
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
 
     assert 'api("/admin/api/status")' not in script
     assert "updateHeader" not in script
@@ -85,7 +309,9 @@ def test_admin_static_no_longer_fetches_global_status_header():
 
 
 def test_admin_static_hides_managed_source_label():
-    script = Path("api/admin_static/admin.js").read_text(encoding="utf-8")
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
 
     assert 'managed_env: "",' in script
     assert "hasOwnProperty.call(labels, source)" in script
@@ -93,18 +319,72 @@ def test_admin_static_hides_managed_source_label():
     assert "sourceEl.textContent = source" in script
 
 
+def test_admin_static_places_reasoning_fields_in_model_config():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'sections: ["models", "reasoning", "web_tools"]' in script
+    assert 'sections: ["models", "thinking", "web_tools"]' not in script
+
+
+def test_admin_static_model_combobox_owns_dropdown_and_search_behavior():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+    styles = Path("src/free_claude_code/api/admin_static/admin.css").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'api("/admin/api/models" + (refresh ? "/refresh" : "")' in script
+    assert 'field.type === "model" || field.type === "optional_model"' in script
+    assert 'input.setAttribute("role", "combobox")' in script
+    assert 'listbox.setAttribute("role", "listbox")' in script
+    assert 'toggle.className = "model-combobox-toggle"' in script
+    assert "class ModelCombobox" in script
+    assert 'input.addEventListener("click", () => this.open())' in script
+    assert "value.toLocaleLowerCase().includes(normalizedQuery)" in script
+    assert 'event.key === "ArrowDown" || event.key === "ArrowUp"' in script
+    assert "this.setActive(this.visibleOptions.length - 1)" in script
+    assert 'event.key === "Enter"' in script
+    assert 'event.key === "Escape"' in script
+    assert 'document.createElement("datalist")' not in script
+    assert ".model-combobox-list" in styles
+    assert ".model-combobox-option.active" in styles
+    assert styles.count("background-image: var(--dropdown-chevron)") == 2
+
+
+def test_admin_static_model_combobox_preserves_custom_slugs_and_none_semantics():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert '? ["None", ...state.modelOptions]' in script
+    assert "You can still enter a custom slug." in script
+    assert 'input.dataset.fieldType === "optional_model"' in script
+    assert 'return "";' in script
+    assert "await hydrateModelOptions();" in script
+    assert "Model fields remain editable" in script
+    assert "result.failed_providers || []" in script
+    assert '"warn"' in script
+
+
 def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).get("/admin/api/config")
 
     assert response.status_code == 200
     body = response.json()
     keys = {field["key"] for field in body["fields"]}
+    assert "MODEL_FABLE" in keys
+    assert "REASONING_FABLE" in keys
     assert "ANTHROPIC_AUTH_TOKEN" in keys
     assert "OPENROUTER_API_KEY" in keys
+    assert "AWS_BEARER_TOKEN_BEDROCK" in keys
+    assert "BEDROCK_BASE_URL" in keys
     assert "FIREWORKS_API_KEY" in keys
     assert "CLOUDFLARE_API_TOKEN" in keys
     assert "CLOUDFLARE_ACCOUNT_ID" in keys
@@ -114,6 +394,8 @@ def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
     assert "SAMBANOVA_API_KEY" in keys
     assert "TELEGRAM_PROXY_URL" in keys
     assert "CEREBRAS_API_KEY" in keys
+    assert "OLLAMA_API_KEY" in keys
+    assert "FCC_OPEN_BROWSER" in keys
     assert "ZAI_BASE_URL" not in keys
     assert "CLAUDE_WORKSPACE" not in keys
     assert "CLAUDE_CLI_BIN" not in keys
@@ -128,6 +410,134 @@ def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
         field for field in body["fields"] if field["key"] == "TELEGRAM_PROXY_URL"
     )
     assert telegram_proxy_field["secret"] is True
+    open_browser_field = next(
+        field for field in body["fields"] if field["key"] == "FCC_OPEN_BROWSER"
+    )
+    assert open_browser_field["type"] == "boolean"
+    assert open_browser_field["value"] == "true"
+    assert open_browser_field["restart_required"] is False
+    model_field_types = {
+        field["key"]: field["type"]
+        for field in body["fields"]
+        if field["key"]
+        in {"MODEL", "MODEL_FABLE", "MODEL_OPUS", "MODEL_SONNET", "MODEL_HAIKU"}
+    }
+    assert model_field_types == {
+        "MODEL": "model",
+        "MODEL_FABLE": "optional_model",
+        "MODEL_OPUS": "optional_model",
+        "MODEL_SONNET": "optional_model",
+        "MODEL_HAIKU": "optional_model",
+    }
+    reasoning_policy = next(
+        field for field in body["fields"] if field["key"] == "REASONING_POLICY"
+    )
+    assert reasoning_policy["section"] == "reasoning"
+    assert reasoning_policy["type"] == "select"
+    assert reasoning_policy["value"] == "client"
+    assert reasoning_policy["options"] == [
+        {"value": "off", "label": "Off"},
+        {"value": "client", "label": "From client"},
+        {"value": "low", "label": "Low"},
+        {"value": "medium", "label": "Medium"},
+        {"value": "high", "label": "High"},
+        {"value": "xhigh", "label": "X-High"},
+        {"value": "max", "label": "Max"},
+    ]
+    route_reasoning = next(
+        field for field in body["fields"] if field["key"] == "REASONING_FABLE"
+    )
+    assert route_reasoning["options"] == [
+        {"value": "inherit", "label": "Inherit"},
+        *reasoning_policy["options"],
+    ]
+    restart_required = {
+        field["key"] for field in body["fields"] if field["restart_required"] is True
+    }
+    assert {
+        "ANTHROPIC_AUTH_TOKEN",
+        "DEBUG_PLATFORM_EDITS",
+        "DEBUG_SUBAGENT_STACK",
+        "LOG_RAW_API_PAYLOADS",
+        "LOG_API_ERROR_TRACEBACKS",
+        "LOG_RAW_MESSAGING_CONTENT",
+        "LOG_RAW_CLI_DIAGNOSTICS",
+        "LOG_MESSAGING_ERROR_DETAILS",
+    } <= restart_required
+
+
+def test_admin_models_include_configured_and_cached_canonical_slugs():
+    settings = Settings()
+    settings.model = "nvidia_nim/configured-model"
+    settings.model_opus = "open_router/anthropic/configured-opus"
+    settings.open_router_api_key = "open-router-key"
+    app = create_test_app(settings)
+    provider_manager_for_app(app).cache_model_infos(
+        "open_router",
+        {
+            ProviderModelInfo("anthropic/configured-opus"),
+            ProviderModelInfo("meta/llama-3.3"),
+        },
+    )
+
+    response = _local_client(app).get("/admin/api/models")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "models": [
+            "nvidia_nim/configured-model",
+            "open_router/anthropic/configured-opus",
+            "open_router/meta/llama-3.3",
+        ],
+        "failed_providers": [],
+    }
+
+
+def test_admin_model_refresh_returns_the_updated_canonical_catalog():
+    settings = Settings()
+    settings.model = "deepseek/deepseek-chat"
+    settings.deepseek_api_key = "deepseek-key"
+    app = create_test_app(settings)
+    runtime = app.state.services.admin
+
+    async def refresh_models() -> ProviderModelRefreshResult:
+        provider_manager_for_app(app).cache_model_infos(
+            "deepseek",
+            {ProviderModelInfo("deepseek-reasoner")},
+        )
+        return ProviderModelRefreshResult(refreshed_provider_ids=("deepseek",))
+
+    runtime.refresh_models = AsyncMock(side_effect=refresh_models)
+
+    response = _local_client(app).post("/admin/api/models/refresh")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "models": ["deepseek/deepseek-chat", "deepseek/deepseek-reasoner"],
+        "failed_providers": [],
+    }
+    runtime.refresh_models.assert_awaited_once_with()
+
+
+def test_admin_model_refresh_reports_partial_provider_failures():
+    settings = Settings()
+    settings.model = "deepseek/deepseek-chat"
+    app = create_test_app(settings)
+    runtime = app.state.services.admin
+    runtime.refresh_models = AsyncMock(
+        return_value=ProviderModelRefreshResult(
+            refreshed_provider_ids=("deepseek",),
+            failed_provider_ids=("open_router",),
+        )
+    )
+
+    response = _local_client(app).post("/admin/api/models/refresh")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "models": ["deepseek/deepseek-chat"],
+        "failed_providers": ["open_router"],
+    }
 
 
 def test_admin_config_preserves_managed_env_source_contract(monkeypatch, tmp_path):
@@ -136,7 +546,7 @@ def test_admin_config_preserves_managed_env_source_contract(monkeypatch, tmp_pat
     env_file = tmp_path / ".fcc" / ".env"
     env_file.parent.mkdir(parents=True)
     env_file.write_text("MODEL=open_router/managed-model\n", encoding="utf-8")
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).get("/admin/api/config")
 
@@ -147,10 +557,34 @@ def test_admin_config_preserves_managed_env_source_contract(monkeypatch, tmp_pat
     assert model_field["locked"] is False
 
 
+def test_admin_apply_persists_open_browser_for_next_launch(monkeypatch, tmp_path):
+    _set_home(monkeypatch, tmp_path)
+    _clear_process_config(monkeypatch)
+    app = create_test_app()
+
+    response = _local_client(app).post(
+        "/admin/api/config/apply",
+        json={"values": {"FCC_OPEN_BROWSER": False}},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] is True
+    assert body["pending_fields"] == []
+    assert body["restart"] == {
+        "required": False,
+        "automatic": False,
+        "admin_url": None,
+        "fields": [],
+    }
+    managed_env = tmp_path / ".fcc" / ".env"
+    assert "FCC_OPEN_BROWSER=false" in managed_env.read_text(encoding="utf-8")
+
+
 def test_admin_apply_masks_telegram_proxy_credentials(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
     proxy_url = "https://user:password@proxy.example:8443"
 
     response = _local_client(app).post(
@@ -171,7 +605,7 @@ def test_admin_apply_masks_telegram_proxy_credentials(monkeypatch, tmp_path):
 def test_admin_validate_rejects_bad_model_shape(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/validate",
@@ -189,7 +623,7 @@ def test_admin_apply_writes_complete_managed_env_and_masks_preview(
 ):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -221,7 +655,7 @@ def test_admin_apply_writes_complete_managed_env_and_masks_preview(
 def test_admin_apply_writes_fireworks_key_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -246,7 +680,7 @@ def test_admin_apply_writes_fireworks_key_and_masks_preview(monkeypatch, tmp_pat
 def test_admin_apply_writes_gemini_key_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -271,7 +705,7 @@ def test_admin_apply_writes_gemini_key_and_masks_preview(monkeypatch, tmp_path):
 def test_admin_apply_writes_groq_key_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -296,7 +730,7 @@ def test_admin_apply_writes_groq_key_and_masks_preview(monkeypatch, tmp_path):
 def test_admin_apply_writes_sambanova_key_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -321,7 +755,7 @@ def test_admin_apply_writes_sambanova_key_and_masks_preview(monkeypatch, tmp_pat
 def test_admin_apply_writes_cerebras_key_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -343,10 +777,37 @@ def test_admin_apply_writes_cerebras_key_and_masks_preview(monkeypatch, tmp_path
     assert "CEREBRAS_API_KEY=cb-secret" in text
 
 
+def test_admin_apply_writes_bedrock_region_config_and_masks_key(monkeypatch, tmp_path):
+    _set_home(monkeypatch, tmp_path)
+    _clear_process_config(monkeypatch)
+    app = create_test_app()
+
+    response = _local_client(app).post(
+        "/admin/api/config/apply",
+        json={
+            "values": {
+                "MODEL": "bedrock/openai.gpt-oss-120b",
+                "AWS_BEARER_TOKEN_BEDROCK": "bedrock-secret",
+                "BEDROCK_BASE_URL": ("https://bedrock-mantle.us-west-2.api.aws/v1"),
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] is True
+    assert "AWS_BEARER_TOKEN_BEDROCK=********" in body["env_preview"]
+    env_file = tmp_path / ".fcc" / ".env"
+    text = env_file.read_text(encoding="utf-8")
+    assert "MODEL=bedrock/openai.gpt-oss-120b" in text
+    assert "AWS_BEARER_TOKEN_BEDROCK=bedrock-secret" in text
+    assert "BEDROCK_BASE_URL=https://bedrock-mantle.us-west-2.api.aws/v1" in text
+
+
 def test_admin_apply_writes_cloudflare_fields_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -374,7 +835,7 @@ def test_admin_apply_writes_cloudflare_fields_and_masks_preview(monkeypatch, tmp
 def test_admin_apply_writes_huggingface_key_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -389,6 +850,7 @@ def test_admin_apply_writes_huggingface_key_and_masks_preview(monkeypatch, tmp_p
     assert response.status_code == 200
     body = response.json()
     assert body["applied"] is True
+    assert body["pending_fields"] == []
     assert "HUGGINGFACE_API_KEY=********" in body["env_preview"]
     env_file = tmp_path / ".fcc" / ".env"
     text = env_file.read_text(encoding="utf-8")
@@ -396,10 +858,101 @@ def test_admin_apply_writes_huggingface_key_and_masks_preview(monkeypatch, tmp_p
     assert "HUGGINGFACE_API_KEY=hf-secret" in text
 
 
+@pytest.mark.parametrize(
+    ("device", "credential_key"),
+    [
+        ("nvidia_nim", "NVIDIA_NIM_API_KEY"),
+        ("cpu", "HUGGINGFACE_API_KEY"),
+    ],
+)
+def test_admin_key_change_requires_restart_for_active_voice_backend(
+    monkeypatch,
+    tmp_path,
+    device,
+    credential_key,
+):
+    _set_home(monkeypatch, tmp_path)
+    _clear_process_config(monkeypatch)
+    env_file = tmp_path / ".fcc" / ".env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text(
+        "\n".join(
+            [
+                "VOICE_NOTE_ENABLED=true",
+                f"WHISPER_DEVICE={device}",
+                f"{credential_key}=old-key",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    app = create_test_app()
+
+    response = _local_client(app).post(
+        "/admin/api/config/apply",
+        json={"values": {credential_key: "new-key"}},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] is True
+    assert body["pending_fields"] == [credential_key]
+    assert body["restart"] == {
+        "required": True,
+        "automatic": False,
+        "admin_url": None,
+        "fields": [credential_key],
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "initial", "updated"),
+    [
+        ("ANTHROPIC_AUTH_TOKEN", "old-token", "new-token"),
+        ("DEBUG_PLATFORM_EDITS", "true", "false"),
+        ("DEBUG_SUBAGENT_STACK", "true", "false"),
+        ("LOG_RAW_API_PAYLOADS", "true", "false"),
+        ("LOG_API_ERROR_TRACEBACKS", "true", "false"),
+        ("LOG_RAW_MESSAGING_CONTENT", "true", "false"),
+        ("LOG_RAW_CLI_DIAGNOSTICS", "true", "false"),
+        ("LOG_MESSAGING_ERROR_DETAILS", "true", "false"),
+    ],
+)
+def test_admin_constructor_captured_setting_requires_restart(
+    monkeypatch,
+    tmp_path,
+    key,
+    initial,
+    updated,
+):
+    _set_home(monkeypatch, tmp_path)
+    _clear_process_config(monkeypatch)
+    env_file = tmp_path / ".fcc" / ".env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text(f"{key}={initial}\n", encoding="utf-8")
+    app = create_test_app()
+
+    response = _local_client(app).post(
+        "/admin/api/config/apply",
+        json={"values": {key: updated}},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] is True
+    assert body["pending_fields"] == [key]
+    assert body["restart"] == {
+        "required": True,
+        "automatic": False,
+        "admin_url": None,
+        "fields": [key],
+    }
+
+
 def test_admin_apply_writes_cohere_key_and_masks_preview(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -426,7 +979,7 @@ def test_admin_apply_writes_github_models_token_and_masks_preview(
 ):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -466,7 +1019,7 @@ def test_admin_apply_preserves_hidden_diagnostics_and_smoke_values(
         ),
         encoding="utf-8",
     )
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -498,7 +1051,7 @@ def test_admin_apply_omits_stale_zai_base_url(monkeypatch, tmp_path):
         ),
         encoding="utf-8",
     )
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -529,7 +1082,7 @@ def test_admin_apply_omits_stale_fixed_claude_runtime_settings(monkeypatch, tmp_
         ),
         encoding="utf-8",
     )
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -548,13 +1101,12 @@ def test_admin_apply_omits_stale_fixed_claude_runtime_settings(monkeypatch, tmp_
 def test_admin_apply_restart_required_reports_automatic_restart(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
     callbacks: list[str] = []
 
     async def restart_callback() -> None:
         callbacks.append("restart")
 
-    app.state.admin_restart_callback = restart_callback
+    app = create_test_app(restart_callback=restart_callback)
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -577,7 +1129,7 @@ def test_admin_apply_restart_required_reports_automatic_restart(monkeypatch, tmp
 def test_admin_apply_restart_required_reports_manual_fallback(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     response = _local_client(app).post(
         "/admin/api/config/apply",
@@ -600,7 +1152,7 @@ def test_admin_process_env_values_are_locked_and_not_written(monkeypatch, tmp_pa
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
     monkeypatch.setenv("MODEL", "open_router/process-model")
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     config = _local_client(app).get("/admin/api/config").json()
     model_field = next(field for field in config["fields"] if field["key"] == "MODEL")
@@ -625,7 +1177,7 @@ def test_admin_first_apply_migrates_repo_env(monkeypatch, tmp_path):
         "MODEL=deepseek/deepseek-chat\nDEEPSEEK_API_KEY=deepseek-secret\n",
         encoding="utf-8",
     )
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     config = _local_client(app).get("/admin/api/config").json()
     model_field = next(field for field in config["fields"] if field["key"] == "MODEL")
@@ -646,7 +1198,7 @@ def test_admin_first_apply_migrates_repo_env(monkeypatch, tmp_path):
 def test_admin_local_provider_status_reports_reachable(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
-    app = create_app(lifespan_enabled=False)
+    app = create_test_app()
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -661,7 +1213,7 @@ def test_admin_local_provider_status_reports_reachable(monkeypatch, tmp_path):
         async def get(self, url: str):
             return httpx.Response(200, json={"data": []})
 
-    with patch("api.admin_routes.httpx.AsyncClient", FakeAsyncClient):
+    with patch("free_claude_code.api.admin_routes.httpx.AsyncClient", FakeAsyncClient):
         response = _local_client(app).get("/admin/api/providers/local-status")
 
     assert response.status_code == 200

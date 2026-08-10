@@ -1,35 +1,23 @@
 """Tests for Cohere Compatibility API provider."""
 
-from contextlib import asynccontextmanager
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from providers.base import ProviderConfig
-from providers.cohere import COHERE_DEFAULT_BASE, CohereProvider
-from providers.exceptions import InvalidRequestError
+from free_claude_code.application.errors import InvalidRequestError
+from free_claude_code.config.provider_catalog import COHERE_DEFAULT_BASE
+from free_claude_code.providers.base import ProviderConfig
+from tests.providers.request_factory import make_messages_request
+from tests.providers.support import (
+    immediate_admission,
+    profiled_provider,
+    reasoning_for,
+)
 
 
-class MockMessage:
-    def __init__(self, role, content):
-        self.role = role
-        self.content = content
-
-
-class MockRequest:
-    def __init__(self, **kwargs):
-        self.model = "command-a-plus-05-2026"
-        self.messages = [MockMessage("user", "Hello")]
-        self.max_tokens = 100
-        self.temperature = 0.5
-        self.top_p = 0.9
-        self.system = "System prompt"
-        self.stop_sequences = None
-        self.tools = []
-        self.thinking = MagicMock()
-        self.thinking.enabled = True
-        for key, value in kwargs.items():
-            setattr(self, key, value)
+def make_request(**overrides):
+    return make_messages_request("command-a-plus-05-2026", **overrides)
 
 
 @pytest.fixture
@@ -39,30 +27,12 @@ def cohere_config():
         base_url=COHERE_DEFAULT_BASE,
         rate_limit=10,
         rate_window=60,
-        enable_thinking=True,
     )
-
-
-@pytest.fixture(autouse=True)
-def mock_rate_limiter():
-    @asynccontextmanager
-    async def _slot():
-        yield
-
-    with patch("providers.transports.openai_chat.transport.GlobalRateLimiter") as mock:
-        instance = mock.get_scoped_instance.return_value
-
-        async def _passthrough(fn, *args, **kwargs):
-            return await fn(*args, **kwargs)
-
-        instance.execute_with_retry = AsyncMock(side_effect=_passthrough)
-        instance.concurrency_slot.side_effect = _slot
-        yield instance
 
 
 @pytest.fixture
 def cohere_provider(cohere_config):
-    return CohereProvider(cohere_config)
+    return profiled_provider("cohere", cohere_config, admission=immediate_admission())
 
 
 def test_default_base_url_constant():
@@ -70,8 +40,12 @@ def test_default_base_url_constant():
 
 
 def test_init_uses_default_base_url_and_api_key(cohere_config):
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI") as mock_openai:
-        provider = CohereProvider(cohere_config)
+    with patch(
+        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI"
+    ) as mock_openai:
+        provider = profiled_provider(
+            "cohere", cohere_config, admission=immediate_admission()
+        )
 
     assert provider._api_key == "test_cohere_key"
     assert provider._base_url == COHERE_DEFAULT_BASE
@@ -79,17 +53,17 @@ def test_init_uses_default_base_url_and_api_key(cohere_config):
 
 
 def test_init_strips_trailing_slash(cohere_config):
-    config = cohere_config.model_copy(update={"base_url": f"{COHERE_DEFAULT_BASE}/"})
+    config = replace(cohere_config, base_url=f"{COHERE_DEFAULT_BASE}/")
 
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI"):
-        provider = CohereProvider(config)
+    with patch("free_claude_code.providers.openai_chat.provider.AsyncOpenAI"):
+        provider = profiled_provider("cohere", config, admission=immediate_admission())
 
     assert provider._base_url == COHERE_DEFAULT_BASE
 
 
 def test_build_request_body_sanitizes_documented_unsupported_fields(cohere_provider):
     with patch(
-        "providers.transports.openai_chat.request_policy.build_base_request_body"
+        "free_claude_code.providers.openai_chat.request_policy.build_base_request_body"
     ) as mock_convert:
         mock_convert.return_value = {
             "model": "command-a-plus-05-2026",
@@ -107,7 +81,7 @@ def test_build_request_body_sanitizes_documented_unsupported_fields(cohere_provi
             "parallel_tool_calls": True,
         }
 
-        body = cohere_provider._build_request_body(MockRequest())
+        body = cohere_provider._build_request_body(make_request())
 
     assert body["messages"][0].get("name") is None
     assert body["max_tokens"] == 42
@@ -127,15 +101,18 @@ def test_build_request_body_sanitizes_documented_unsupported_fields(cohere_provi
         assert key not in body
 
 
-def test_build_request_body_maps_thinking_enabled_to_reasoning_high(cohere_provider):
-    body = cohere_provider._build_request_body(MockRequest())
+def test_build_request_body_maps_reasoning_on_to_high(cohere_provider):
+    request = make_request()
+    body = cohere_provider._build_request_body(
+        request, reasoning=reasoning_for(request)
+    )
 
     assert body["reasoning_effort"] == "high"
 
 
 def test_build_request_body_preserves_replayed_reasoning_content(cohere_provider):
     with patch(
-        "providers.transports.openai_chat.request_policy.build_base_request_body"
+        "free_claude_code.providers.openai_chat.request_policy.build_base_request_body"
     ) as mock_convert:
         mock_convert.return_value = {
             "model": "command-a-plus-05-2026",
@@ -148,7 +125,10 @@ def test_build_request_body_preserves_replayed_reasoning_content(cohere_provider
             ],
         }
 
-        body = cohere_provider._build_request_body(MockRequest())
+        request = make_request()
+        body = cohere_provider._build_request_body(
+            request, reasoning=reasoning_for(request)
+        )
 
     assert body["messages"] == [
         {
@@ -160,24 +140,26 @@ def test_build_request_body_preserves_replayed_reasoning_content(cohere_provider
     assert body["reasoning_effort"] == "high"
 
 
-def test_build_request_body_maps_thinking_disabled_to_reasoning_none():
-    provider = CohereProvider(
+def test_build_request_body_maps_reasoning_off_to_none():
+    provider = profiled_provider(
+        "cohere",
         ProviderConfig(
             api_key="test_cohere_key",
             base_url=COHERE_DEFAULT_BASE,
             rate_limit=10,
             rate_window=60,
-            enable_thinking=False,
-        )
+        ),
+        admission=immediate_admission(),
     )
 
-    body = provider._build_request_body(MockRequest())
+    request = make_request(thinking={"type": "disabled"})
+    body = provider._build_request_body(request, reasoning=reasoning_for(request))
 
     assert body["reasoning_effort"] == "none"
 
 
 def test_build_request_body_promotes_allowed_extra_body(cohere_provider):
-    req = MockRequest(
+    req = make_request(
         extra_body={
             "frequency_penalty": 0.1,
             "presence_penalty": 0.2,
@@ -186,7 +168,7 @@ def test_build_request_body_promotes_allowed_extra_body(cohere_provider):
         }
     )
 
-    body = cohere_provider._build_request_body(req)
+    body = cohere_provider._build_request_body(req, reasoning=reasoning_for(req))
 
     assert body["frequency_penalty"] == 0.1
     assert body["presence_penalty"] == 0.2
@@ -196,10 +178,10 @@ def test_build_request_body_promotes_allowed_extra_body(cohere_provider):
 
 
 def test_build_request_body_rejects_unsupported_extra_body(cohere_provider):
-    req = MockRequest(extra_body={"documents": [{"text": "x"}]})
+    req = make_request(extra_body={"documents": [{"text": "x"}]})
 
     with pytest.raises(InvalidRequestError, match="Unsupported"):
-        cohere_provider._build_request_body(req)
+        cohere_provider._build_request_body(req, reasoning=reasoning_for(req))
 
 
 @pytest.mark.asyncio
@@ -226,7 +208,7 @@ async def test_stream_response_text(cohere_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in cohere_provider.stream_response(MockRequest())
+            event async for event in cohere_provider.stream_response(make_request())
         ]
 
     assert any(
@@ -261,7 +243,7 @@ async def test_stream_response_tool_call(cohere_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in cohere_provider.stream_response(MockRequest())
+            event async for event in cohere_provider.stream_response(make_request())
         ]
 
     assert any(
@@ -296,7 +278,7 @@ async def test_stream_response_reasoning_content(cohere_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in cohere_provider.stream_response(MockRequest())
+            event async for event in cohere_provider.stream_response(make_request())
         ]
 
     assert any(

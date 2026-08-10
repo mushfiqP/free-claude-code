@@ -1,34 +1,19 @@
 """Tests for SambaNova Cloud (OpenAI-compatible) provider."""
 
-from contextlib import asynccontextmanager
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from providers.base import ProviderConfig
-from providers.sambanova import SAMBANOVA_DEFAULT_BASE, SambaNovaProvider
+from free_claude_code.config.provider_catalog import SAMBANOVA_DEFAULT_BASE
+from free_claude_code.core.reasoning import ReasoningEffort, ReasoningPolicy
+from free_claude_code.providers.base import ProviderConfig
+from tests.providers.request_factory import make_messages_request
+from tests.providers.support import immediate_admission, profiled_provider
 
 
-class MockMessage:
-    def __init__(self, role, content):
-        self.role = role
-        self.content = content
-
-
-class MockRequest:
-    def __init__(self, **kwargs):
-        self.model = "Meta-Llama-3.3-70B-Instruct"
-        self.messages = [MockMessage("user", "Hello")]
-        self.max_tokens = 100
-        self.temperature = 0.5
-        self.top_p = 0.9
-        self.system = "System prompt"
-        self.stop_sequences = None
-        self.tools = []
-        self.thinking = MagicMock()
-        self.thinking.enabled = True
-        for key, value in kwargs.items():
-            setattr(self, key, value)
+def make_request(**overrides):
+    return make_messages_request("Meta-Llama-3.3-70B-Instruct", **overrides)
 
 
 @pytest.fixture
@@ -38,32 +23,14 @@ def sambanova_config():
         base_url=SAMBANOVA_DEFAULT_BASE,
         rate_limit=10,
         rate_window=60,
-        enable_thinking=True,
     )
-
-
-@pytest.fixture(autouse=True)
-def mock_rate_limiter():
-    """Mock the global rate limiter to prevent waiting."""
-
-    @asynccontextmanager
-    async def _slot():
-        yield
-
-    with patch("providers.transports.openai_chat.transport.GlobalRateLimiter") as mock:
-        instance = mock.get_scoped_instance.return_value
-
-        async def _passthrough(fn, *args, **kwargs):
-            return await fn(*args, **kwargs)
-
-        instance.execute_with_retry = AsyncMock(side_effect=_passthrough)
-        instance.concurrency_slot.side_effect = _slot
-        yield instance
 
 
 @pytest.fixture
 def sambanova_provider(sambanova_config):
-    return SambaNovaProvider(sambanova_config)
+    return profiled_provider(
+        "sambanova", sambanova_config, admission=immediate_admission()
+    )
 
 
 def test_default_base_url_constant():
@@ -71,8 +38,12 @@ def test_default_base_url_constant():
 
 
 def test_init_uses_default_base_url_and_api_key(sambanova_config):
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI") as mock_openai:
-        provider = SambaNovaProvider(sambanova_config)
+    with patch(
+        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI"
+    ) as mock_openai:
+        provider = profiled_provider(
+            "sambanova", sambanova_config, admission=immediate_admission()
+        )
 
     assert provider._api_key == "test_sambanova_key"
     assert provider._base_url == SAMBANOVA_DEFAULT_BASE
@@ -80,19 +51,19 @@ def test_init_uses_default_base_url_and_api_key(sambanova_config):
 
 
 def test_init_strips_trailing_slash(sambanova_config):
-    config = sambanova_config.model_copy(
-        update={"base_url": f"{SAMBANOVA_DEFAULT_BASE}/"}
-    )
+    config = replace(sambanova_config, base_url=f"{SAMBANOVA_DEFAULT_BASE}/")
 
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI"):
-        provider = SambaNovaProvider(config)
+    with patch("free_claude_code.providers.openai_chat.provider.AsyncOpenAI"):
+        provider = profiled_provider(
+            "sambanova", config, admission=immediate_admission()
+        )
 
     assert provider._base_url == SAMBANOVA_DEFAULT_BASE
 
 
 def test_build_request_body_basic(sambanova_provider):
     """Basic request body conversion attaches system message and keeps max_tokens."""
-    body = sambanova_provider._build_request_body(MockRequest())
+    body = sambanova_provider._build_request_body(make_request())
 
     assert body["model"] == "Meta-Llama-3.3-70B-Instruct"
     assert body["messages"][0]["role"] == "system"
@@ -101,13 +72,34 @@ def test_build_request_body_basic(sambanova_provider):
 
 
 def test_build_request_body_preserves_caller_extra_body(sambanova_provider):
-    req = MockRequest(extra_body={"metadata": {"user": "u1"}})
+    req = make_request(extra_body={"metadata": {"user": "u1"}})
 
     body = sambanova_provider._build_request_body(req)
 
     eb = body.get("extra_body")
     assert isinstance(eb, dict)
     assert eb.get("metadata") == {"user": "u1"}
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "expected"),
+    (
+        (ReasoningPolicy.provider_default(), None),
+        (ReasoningPolicy.off(), None),
+        (ReasoningPolicy.on(effort=ReasoningEffort.LOW), "low"),
+        (ReasoningPolicy.on(effort=ReasoningEffort.XHIGH), "high"),
+        (ReasoningPolicy.on(), "medium"),
+    ),
+)
+def test_build_request_body_uses_only_documented_reasoning_efforts(
+    sambanova_provider, reasoning, expected
+):
+    body = sambanova_provider._build_request_body(
+        make_request(),
+        reasoning=reasoning,
+    )
+
+    assert body.get("reasoning_effort") == expected
 
 
 @pytest.mark.asyncio
@@ -135,7 +127,7 @@ async def test_stream_response_text(sambanova_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in sambanova_provider.stream_response(MockRequest())
+            event async for event in sambanova_provider.stream_response(make_request())
         ]
 
     assert any(
@@ -170,7 +162,7 @@ async def test_stream_response_tool_call(sambanova_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in sambanova_provider.stream_response(MockRequest())
+            event async for event in sambanova_provider.stream_response(make_request())
         ]
 
     assert any(
@@ -206,7 +198,7 @@ async def test_stream_response_reasoning_content(sambanova_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in sambanova_provider.stream_response(MockRequest())
+            event async for event in sambanova_provider.stream_response(make_request())
         ]
 
     assert any(

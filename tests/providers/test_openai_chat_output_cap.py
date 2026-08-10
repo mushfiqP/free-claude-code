@@ -1,21 +1,23 @@
 """Tests for OpenAI-compatible output-token cap recovery (issue #955).
 
-Covers the pure parse/clamp helpers and the transport behavior that clamps
+Covers the pure parse/clamp helpers and the provider behavior that clamps
 ``max_completion_tokens``/``max_tokens`` to the upstream maximum, retries once,
 and learns the cap so later requests clamp proactively.
 """
 
-from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from providers.base import ProviderConfig
-from providers.groq import GROQ_DEFAULT_BASE, GroqProvider
-from providers.transports.openai_chat.output_cap import (
+from free_claude_code.config.provider_catalog import GROQ_DEFAULT_BASE
+from free_claude_code.providers.base import ProviderConfig
+from free_claude_code.providers.groq import GroqProvider
+from free_claude_code.providers.openai_chat.output_cap import (
     clamp_output_tokens,
     parse_output_token_cap,
 )
+from tests.providers.request_factory import make_messages_request
+from tests.providers.support import immediate_admission
 
 
 class _BadRequest(Exception):
@@ -34,10 +36,11 @@ class _BadRequest(Exception):
 
 def test_parse_cap_from_groq_message():
     error = _BadRequest(
-        "max_completion_tokens must be less than or equal to 40960, the maximum "
-        "value for max_completion_tokens is less than the context_window for this model"
+        "`max_completion_tokens` must be less than or equal to `16384`, the maximum "
+        "value for `max_completion_tokens` is less than the `context_window` for this "
+        "model"
     )
-    assert parse_output_token_cap(error) == 40960
+    assert parse_output_token_cap(error) == 16384
 
 
 @pytest.mark.parametrize(
@@ -105,45 +108,8 @@ def test_clamp_ignores_bool_values():
 
 
 # --------------------------------------------------------------------------- #
-# Transport integration (via GroqProvider, which uses max_completion_tokens)
+# Provider integration (via Groq's profile, which uses max_completion_tokens)
 # --------------------------------------------------------------------------- #
-
-
-class MockMessage:
-    def __init__(self, role, content):
-        self.role = role
-        self.content = content
-
-
-class MockRequest:
-    def __init__(self, max_tokens=64000):
-        self.model = "llama-3.3-70b-versatile"
-        self.messages = [MockMessage("user", "Hello")]
-        self.max_tokens = max_tokens
-        self.temperature = 0.5
-        self.top_p = 0.9
-        self.system = "System prompt"
-        self.stop_sequences = None
-        self.tools = []
-        self.thinking = MagicMock()
-        self.thinking.enabled = False
-
-
-@pytest.fixture(autouse=True)
-def mock_rate_limiter():
-    @asynccontextmanager
-    async def _slot():
-        yield
-
-    with patch("providers.transports.openai_chat.transport.GlobalRateLimiter") as mock:
-        instance = mock.get_scoped_instance.return_value
-
-        async def _passthrough(fn, *args, **kwargs):
-            return await fn(*args, **kwargs)
-
-        instance.execute_with_retry = AsyncMock(side_effect=_passthrough)
-        instance.concurrency_slot.side_effect = _slot
-        yield instance
 
 
 @pytest.fixture
@@ -154,38 +120,69 @@ def groq_provider():
             base_url=GROQ_DEFAULT_BASE,
             rate_limit=10,
             rate_window=60,
-            enable_thinking=False,
-        )
+        ),
+        admission=immediate_admission(),
     )
 
 
 @pytest.mark.asyncio
 async def test_create_stream_clamps_and_learns_on_cap_rejection(groq_provider):
-    body = groq_provider._build_request_body(MockRequest(max_tokens=64000))
+    body = groq_provider._build_request_body(
+        make_messages_request(
+            "llama-3.3-70b-versatile",
+            max_tokens=64000,
+            thinking={"enabled": False},
+        )
+    )
     assert body["max_completion_tokens"] == 64000
     model = body["model"]
 
-    error = _BadRequest("max_completion_tokens must be less than or equal to 40960")
+    error = _BadRequest(
+        "invalid request",
+        body={
+            "message": (
+                "`max_completion_tokens` must be less than or equal to `16384`, "
+                "the maximum value for `max_completion_tokens` is less than the "
+                "`context_window` for this model"
+            ),
+            "type": "invalid_request_error",
+            "param": "max_completion_tokens",
+        },
+    )
     create = AsyncMock(side_effect=[error, object()])
 
     with patch.object(groq_provider._client.chat.completions, "create", create):
-        _stream, used_body = await groq_provider._create_stream(body)
+        _stream, used_body, attempt = await groq_provider._create_stream(
+            body,
+            groq_provider._admission.new_retry_session(),
+        )
+        await attempt.aclose()
 
     assert create.call_count == 2
-    assert create.call_args_list[1].kwargs["max_completion_tokens"] == 40960
-    assert used_body["max_completion_tokens"] == 40960
-    assert groq_provider._model_output_caps[model] == 40960
+    assert create.call_args_list[1].kwargs["max_completion_tokens"] == 16384
+    assert used_body["max_completion_tokens"] == 16384
+    assert groq_provider._model_output_caps[model] == 16384
 
 
 @pytest.mark.asyncio
 async def test_learned_cap_clamps_next_request_without_a_400(groq_provider):
-    body = groq_provider._build_request_body(MockRequest(max_tokens=64000))
+    body = groq_provider._build_request_body(
+        make_messages_request(
+            "llama-3.3-70b-versatile",
+            max_tokens=64000,
+            thinking={"enabled": False},
+        )
+    )
     model = body["model"]
     groq_provider._model_output_caps[model] = 40960
 
     create = AsyncMock(return_value=object())
     with patch.object(groq_provider._client.chat.completions, "create", create):
-        _stream, used_body = await groq_provider._create_stream(body)
+        _stream, used_body, attempt = await groq_provider._create_stream(
+            body,
+            groq_provider._admission.new_retry_session(),
+        )
+        await attempt.aclose()
 
     assert create.call_count == 1
     assert create.call_args.kwargs["max_completion_tokens"] == 40960
@@ -194,14 +191,23 @@ async def test_learned_cap_clamps_next_request_without_a_400(groq_provider):
 
 @pytest.mark.asyncio
 async def test_unrelated_400_is_not_clamped_and_propagates(groq_provider):
-    body = groq_provider._build_request_body(MockRequest(max_tokens=100))
+    body = groq_provider._build_request_body(
+        make_messages_request(
+            "llama-3.3-70b-versatile",
+            max_tokens=100,
+            thinking={"enabled": False},
+        )
+    )
     create = AsyncMock(side_effect=_BadRequest("messages: invalid role 'wizard'"))
 
     with (
         patch.object(groq_provider._client.chat.completions, "create", create),
         pytest.raises(Exception, match="wizard"),
     ):
-        await groq_provider._create_stream(body)
+        await groq_provider._create_stream(
+            body,
+            groq_provider._admission.new_retry_session(),
+        )
 
     assert create.call_count == 1
     assert groq_provider._model_output_caps == {}

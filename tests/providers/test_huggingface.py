@@ -1,34 +1,20 @@
 """Tests for Hugging Face Inference Providers."""
 
-from contextlib import asynccontextmanager
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from providers.base import ProviderConfig
-from providers.huggingface import HUGGINGFACE_DEFAULT_BASE, HuggingFaceProvider
+from free_claude_code.config.provider_catalog import HUGGINGFACE_DEFAULT_BASE
+from free_claude_code.core.anthropic import ReasoningReplayMode
+from free_claude_code.core.reasoning import ReasoningEffort, ReasoningPolicy
+from free_claude_code.providers.base import ProviderConfig
+from tests.providers.request_factory import make_messages_request
+from tests.providers.support import immediate_admission, profiled_provider
 
 
-class MockMessage:
-    def __init__(self, role, content):
-        self.role = role
-        self.content = content
-
-
-class MockRequest:
-    def __init__(self, **kwargs):
-        self.model = "openai/gpt-oss-120b:fastest"
-        self.messages = [MockMessage("user", "Hello")]
-        self.max_tokens = 100
-        self.temperature = 0.5
-        self.top_p = 0.9
-        self.system = "System prompt"
-        self.stop_sequences = None
-        self.tools = []
-        self.thinking = MagicMock()
-        self.thinking.enabled = True
-        for key, value in kwargs.items():
-            setattr(self, key, value)
+def make_request(**overrides):
+    return make_messages_request("openai/gpt-oss-120b:fastest", **overrides)
 
 
 @pytest.fixture
@@ -38,30 +24,14 @@ def huggingface_config():
         base_url=HUGGINGFACE_DEFAULT_BASE,
         rate_limit=10,
         rate_window=60,
-        enable_thinking=True,
     )
-
-
-@pytest.fixture(autouse=True)
-def mock_rate_limiter():
-    @asynccontextmanager
-    async def _slot():
-        yield
-
-    with patch("providers.transports.openai_chat.transport.GlobalRateLimiter") as mock:
-        instance = mock.get_scoped_instance.return_value
-
-        async def _passthrough(fn, *args, **kwargs):
-            return await fn(*args, **kwargs)
-
-        instance.execute_with_retry = AsyncMock(side_effect=_passthrough)
-        instance.concurrency_slot.side_effect = _slot
-        yield instance
 
 
 @pytest.fixture
 def huggingface_provider(huggingface_config):
-    return HuggingFaceProvider(huggingface_config)
+    return profiled_provider(
+        "huggingface", huggingface_config, admission=immediate_admission()
+    )
 
 
 def test_default_base_url_constant():
@@ -69,8 +39,12 @@ def test_default_base_url_constant():
 
 
 def test_init_uses_default_base_url_and_api_key(huggingface_config):
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI") as mock_openai:
-        provider = HuggingFaceProvider(huggingface_config)
+    with patch(
+        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI"
+    ) as mock_openai:
+        provider = profiled_provider(
+            "huggingface", huggingface_config, admission=immediate_admission()
+        )
 
     assert provider._api_key == "test_hf_key"
     assert provider._base_url == HUGGINGFACE_DEFAULT_BASE
@@ -78,19 +52,19 @@ def test_init_uses_default_base_url_and_api_key(huggingface_config):
 
 
 def test_init_strips_trailing_slash(huggingface_config):
-    config = huggingface_config.model_copy(
-        update={"base_url": f"{HUGGINGFACE_DEFAULT_BASE}/"}
-    )
+    config = replace(huggingface_config, base_url=f"{HUGGINGFACE_DEFAULT_BASE}/")
 
-    with patch("providers.transports.openai_chat.transport.AsyncOpenAI"):
-        provider = HuggingFaceProvider(config)
+    with patch("free_claude_code.providers.openai_chat.provider.AsyncOpenAI"):
+        provider = profiled_provider(
+            "huggingface", config, admission=immediate_admission()
+        )
 
     assert provider._base_url == HUGGINGFACE_DEFAULT_BASE
 
 
 def test_build_request_body_keeps_max_tokens(huggingface_provider):
     with patch(
-        "providers.transports.openai_chat.request_policy.build_base_request_body"
+        "free_claude_code.providers.openai_chat.request_policy.build_base_request_body"
     ) as mock_convert:
         mock_convert.return_value = {
             "model": "openai/gpt-oss-120b:fastest",
@@ -98,19 +72,92 @@ def test_build_request_body_keeps_max_tokens(huggingface_provider):
             "max_tokens": 42,
         }
 
-        body = huggingface_provider._build_request_body(MockRequest())
+        body = huggingface_provider._build_request_body(make_request())
 
+    mock_convert.assert_called_once()
+    assert (
+        mock_convert.call_args.kwargs["reasoning_replay"]
+        is ReasoningReplayMode.DISABLED
+    )
     assert body["messages"][0].get("name") == "alice"
     assert body["max_tokens"] == 42
     assert "max_completion_tokens" not in body
 
 
 def test_build_request_body_preserves_caller_extra_body(huggingface_provider):
-    req = MockRequest(extra_body={"provider": "auto", "bill_to": "my-org"})
+    extra_body = {"provider": "auto", "routing": {"bill_to": "my-org"}}
+    req = make_request(extra_body=extra_body)
 
     body = huggingface_provider._build_request_body(req)
 
-    assert body["extra_body"] == {"provider": "auto", "bill_to": "my-org"}
+    assert body["extra_body"] == extra_body
+    assert body["extra_body"] is not extra_body
+    assert body["extra_body"]["routing"] is not extra_body["routing"]
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    (
+        ReasoningPolicy.off(),
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        ReasoningPolicy.on(budget_tokens=4096),
+    ),
+)
+def test_build_request_body_leaves_reasoning_control_to_selected_upstream(
+    huggingface_provider, reasoning
+):
+    body = huggingface_provider._build_request_body(
+        make_request(),
+        reasoning=reasoning,
+    )
+
+    assert "reasoning_effort" not in body
+    assert "reasoning" not in body
+    assert "thinking" not in body
+    assert "extra_body" not in body
+
+
+def test_build_request_body_does_not_replay_prior_thinking_blocks(
+    huggingface_provider,
+):
+    req = make_request(
+        system=None,
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hidden prior thought"},
+                    {"type": "text", "text": "visible answer"},
+                ],
+            }
+        ],
+    )
+
+    body = huggingface_provider._build_request_body(req)
+
+    assert body["messages"] == [{"role": "assistant", "content": "visible answer"}]
+    assert "reasoning_content" not in body["messages"][0]
+    assert "hidden prior thought" not in str(body)
+
+
+def test_build_request_body_does_not_replay_top_level_reasoning_content(
+    huggingface_provider,
+):
+    req = make_request(
+        system=None,
+        messages=[
+            {
+                "role": "assistant",
+                "content": "visible answer",
+                "reasoning_content": "hidden prior reasoning",
+            }
+        ],
+    )
+
+    body = huggingface_provider._build_request_body(req)
+
+    assert body["messages"] == [{"role": "assistant", "content": "visible answer"}]
+    assert "hidden prior reasoning" not in str(body)
 
 
 @pytest.mark.asyncio
@@ -137,7 +184,8 @@ async def test_stream_response_text(huggingface_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in huggingface_provider.stream_response(MockRequest())
+            event
+            async for event in huggingface_provider.stream_response(make_request())
         ]
 
     assert any(
@@ -170,7 +218,8 @@ async def test_stream_response_reasoning_content(huggingface_provider):
         mock_create.return_value = mock_stream()
 
         events = [
-            event async for event in huggingface_provider.stream_response(MockRequest())
+            event
+            async for event in huggingface_provider.stream_response(make_request())
         ]
 
     assert any(

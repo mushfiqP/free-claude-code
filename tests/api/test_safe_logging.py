@@ -4,12 +4,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 
-from api import provider_execution, request_errors
-from api.handlers import MessagesHandler, TokenCountHandler
-from api.models.anthropic import Message, MessagesRequest
-from config.settings import Settings
-from core.anthropic import AnthropicStreamLedger
+from free_claude_code.api import request_errors
+from free_claude_code.api.handlers import MessagesHandler, TokenCountHandler
+from free_claude_code.application import execution
+from free_claude_code.config.settings import Settings
+from free_claude_code.core.anthropic import AnthropicStreamLedger
+from free_claude_code.core.anthropic.models import Message, MessagesRequest
 
 
 @pytest.mark.asyncio
@@ -22,7 +24,7 @@ async def test_create_message_skips_full_payload_debug_log_by_default():
         yield "event: ping\ndata: {}\n\n"
 
     mock_provider.stream_response = fake_stream
-    service = MessagesHandler(settings, provider_getter=lambda _: mock_provider)
+    service = MessagesHandler(settings, provider_resolver=lambda _: mock_provider)
 
     request = MessagesRequest(
         model="claude-3-haiku-20240307",
@@ -30,7 +32,7 @@ async def test_create_message_skips_full_payload_debug_log_by_default():
         messages=[Message(role="user", content="secret-user-text")],
     )
 
-    with patch.object(provider_execution.logger, "debug") as mock_debug:
+    with patch.object(execution.logger, "debug") as mock_debug:
         await service.create(request)
 
     full_payload_calls = [
@@ -51,14 +53,14 @@ async def test_create_message_logs_full_payload_when_opt_in():
         yield "event: ping\ndata: {}\n\n"
 
     mock_provider.stream_response = fake_stream
-    service = MessagesHandler(settings, provider_getter=lambda _: mock_provider)
+    service = MessagesHandler(settings, provider_resolver=lambda _: mock_provider)
     request = MessagesRequest(
         model="claude-3-haiku-20240307",
         max_tokens=10,
         messages=[Message(role="user", content="visible")],
     )
 
-    with patch.object(provider_execution.logger, "debug") as mock_debug:
+    with patch.object(execution.logger, "debug") as mock_debug:
         await service.create(request)
 
     keys = [c.args[0] for c in mock_debug.call_args_list if c.args]
@@ -66,7 +68,9 @@ async def test_create_message_logs_full_payload_when_opt_in():
 
 
 def test_stream_ledger_default_debug_has_no_serialized_json_content():
-    with patch("core.anthropic.streaming.emitter.logger.debug") as mock_debug:
+    with patch(
+        "free_claude_code.core.anthropic.streaming.emitter.logger.debug"
+    ) as mock_debug:
         ledger = AnthropicStreamLedger("msg_x", "m", 1, log_raw_events=False)
         ledger.message_start()
 
@@ -74,7 +78,9 @@ def test_stream_ledger_default_debug_has_no_serialized_json_content():
 
 
 def test_stream_ledger_raw_logging_includes_event_body_when_enabled():
-    with patch("core.anthropic.streaming.emitter.logger.debug") as mock_debug:
+    with patch(
+        "free_claude_code.core.anthropic.streaming.emitter.logger.debug"
+    ) as mock_debug:
         ledger = AnthropicStreamLedger("msg_x", "m", 1, log_raw_events=True)
         ledger.message_start()
 
@@ -104,27 +110,28 @@ async def test_create_message_unexpected_error_default_logs_exclude_exception_te
         raise RuntimeError(secret)
 
     mock_provider.stream_response = stream_boom
-    service = MessagesHandler(settings, provider_getter=lambda _: mock_provider)
+    service = MessagesHandler(settings, provider_resolver=lambda _: mock_provider)
     request = MessagesRequest(
         model="claude-3-haiku-20240307",
         max_tokens=10,
         messages=[Message(role="user", content="hi")],
     )
 
-    with (
-        patch.object(request_errors.logger, "error") as log_err,
-        pytest.raises(HTTPException),
-    ):
-        await service.create(request)
+    with patch.object(request_errors.logger, "error") as log_err:
+        response = await service.create(request)
 
     blob = _flatten_log_calls(log_err)
     assert secret not in blob
     assert "RuntimeError" in blob
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 500
+    assert response.headers["x-should-retry"] == "false"
+    assert response.body
 
 
 @pytest.mark.asyncio
-async def test_create_message_unexpected_error_always_returns_500():
-    """Non-provider failures must not leak arbitrary status_code attributes."""
+async def test_create_message_unexpected_error_terminal_json_ignores_status_code():
+    """Non-provider stream failures must not leak arbitrary HTTP status attributes."""
 
     class WeirdError(Exception):
         status_code = 418
@@ -136,25 +143,29 @@ async def test_create_message_unexpected_error_always_returns_500():
         raise WeirdError("no")
 
     mock_provider.stream_response = stream_boom
-    service = MessagesHandler(settings, provider_getter=lambda _: mock_provider)
+    service = MessagesHandler(settings, provider_resolver=lambda _: mock_provider)
     request = MessagesRequest(
         model="claude-3-haiku-20240307",
         max_tokens=10,
         messages=[Message(role="user", content="hi")],
     )
 
-    with pytest.raises(HTTPException) as excinfo:
-        await service.create(request)
+    response = await service.create(request)
 
-    assert excinfo.value.status_code == 500
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 500
+    assert response.headers["x-should-retry"] == "false"
+    payload = bytes(response.body).decode("utf-8")
+    assert '"type":"api_error"' in payload
+    assert '"message":"no"' in payload
 
 
 def test_parse_cli_event_error_logs_metadata_by_default():
     """CLI parser must not log raw error text unless LOG_RAW_CLI_DIAGNOSTICS is on."""
-    from messaging.event_parser import parse_cli_event
+    from free_claude_code.messaging.event_parser import parse_cli_event
 
     secret = "user-secret-parser-leak-xyz"
-    with patch("messaging.event_parser.logger.info") as log_info:
+    with patch("free_claude_code.messaging.event_parser.logger.info") as log_info:
         parse_cli_event(
             {"type": "error", "error": {"message": secret}}, log_raw_cli=False
         )
@@ -164,10 +175,10 @@ def test_parse_cli_event_error_logs_metadata_by_default():
 
 
 def test_parse_cli_event_error_logs_text_when_log_raw_cli_enabled():
-    from messaging.event_parser import parse_cli_event
+    from free_claude_code.messaging.event_parser import parse_cli_event
 
     secret = "visible-cli-parser-msg"
-    with patch("messaging.event_parser.logger.info") as log_info:
+    with patch("free_claude_code.messaging.event_parser.logger.info") as log_info:
         parse_cli_event(
             {"type": "error", "error": {"message": secret}}, log_raw_cli=True
         )
@@ -187,7 +198,7 @@ def test_count_tokens_unexpected_error_default_logs_exclude_exception_text():
         settings,
         token_counter=boom,
     )
-    from api.models.anthropic import TokenCountRequest
+    from free_claude_code.core.anthropic.models import TokenCountRequest
 
     req = TokenCountRequest(
         model="claude-3-haiku-20240307",
