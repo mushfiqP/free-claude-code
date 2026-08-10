@@ -1,1 +1,0 @@
-{"status":"FAIL","model":"anthropic/claude-fable-5-free","http_code":402,"elapsed_ms":909,"output":"","error":"Access denied: this model is only available to accounts with a balance greater than 0. This is an anti-abuse measure, not a usage charge.\n"}
