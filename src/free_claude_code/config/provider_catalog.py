@@ -54,6 +54,8 @@ OPENAI_CODEX_DEFAULT_BASE = "https://chatgpt.com/backend-api/codex"
 TOKENROUTER_DEFAULT_BASE = "https://api.tokenrouter.com/v1"
 # NaraRoute OpenAI-compatible Chat Completions gateway.
 NARAROUTE_DEFAULT_BASE = "https://router.bynara.id/v1"
+# ZenMux OpenAI-compatible Chat Completions gateway (multi-provider model router).
+ZENMUX_DEFAULT_BASE = "https://zenmux.ai/api/v1"
 
 
 class ProviderAuthKind(StrEnum):
@@ -370,6 +372,15 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
         default_base_url=NARAROUTE_DEFAULT_BASE,
         base_url_attr="nararoute_base_url",
         proxy_attr="nararoute_proxy",
+    ),
+    "zenmux": ProviderDescriptor(
+        provider_id="zenmux",
+        display_name="ZenMux",
+        credential_env="ZENMUX_API_KEY",
+        credential_url="https://zenmux.ai/settings/keys",
+        credential_attr="zenmux_api_key",
+        default_base_url=ZENMUX_DEFAULT_BASE,
+        proxy_attr="zenmux_proxy",
     ),
     "ollama_cloud": ProviderDescriptor(
         provider_id="ollama_cloud",

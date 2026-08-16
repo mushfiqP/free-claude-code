@@ -77,6 +77,7 @@ def _make_settings(**overrides):
     mock.tokenrouter_base_url = TOKENROUTER_DEFAULT_BASE
     mock.nararoute_api_key = "test_nararoute_key"
     mock.nararoute_base_url = NARAROUTE_DEFAULT_BASE
+    mock.zenmux_api_key = "test_zenmux_key"
     mock.lm_studio_base_url = "http://localhost:1234/v1"
     mock.llamacpp_base_url = "http://localhost:8080/v1"
     mock.ollama_base_url = "http://localhost:11434"
@@ -103,6 +104,7 @@ def _make_settings(**overrides):
     mock.zai_proxy = ""
     mock.tokenrouter_proxy = ""
     mock.nararoute_proxy = ""
+    mock.zenmux_proxy = ""
     mock.fireworks_proxy = ""
     mock.fireworks_api_key = "test_fireworks_key"
     mock.novita_proxy = ""
@@ -509,6 +511,7 @@ def test_create_provider_instantiates_each_builtin():
         "zai": OpenAIChatProvider,
         "tokenrouter": OpenAIChatProvider,
         "nararoute": OpenAIChatProvider,
+        "zenmux": OpenAIChatProvider,
         "gemini": GeminiProvider,
         "vertex": VertexProvider,
         "groq": GroqProvider,

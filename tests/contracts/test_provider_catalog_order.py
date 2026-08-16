@@ -36,6 +36,7 @@ _EXPECTED_PROVIDER_ORDER: tuple[str, ...] = (
     "zai",
     "tokenrouter",
     "nararoute",
+    "zenmux",
     "ollama_cloud",
     "lmstudio",
     "llamacpp",

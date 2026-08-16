@@ -694,6 +694,12 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         advanced=True,
     ),
     ConfigFieldSpec(
+        "FCC_SMOKE_MODEL_ZENMUX",
+        "Smoke ZenMux Model",
+        "smoke",
+        advanced=True,
+    ),
+    ConfigFieldSpec(
         "FCC_SMOKE_MODEL_FIREWORKS",
         "Smoke Fireworks Model",
         "smoke",

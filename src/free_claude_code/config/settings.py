@@ -107,6 +107,9 @@ class Settings(BaseSettings):
         validation_alias="NARAROUTE_BASE_URL",
     )
 
+    # ==================== ZenMux Config ====================
+    zenmux_api_key: str = Field(default="", validation_alias="ZENMUX_API_KEY")
+
     # ==================== Fireworks AI Config ====================
     fireworks_api_key: str = Field(default="", validation_alias="FIREWORKS_API_KEY")
 
@@ -209,6 +212,7 @@ class Settings(BaseSettings):
     zai_proxy: str = Field(default="", validation_alias="ZAI_PROXY")
     tokenrouter_proxy: str = Field(default="", validation_alias="TOKENROUTER_PROXY")
     nararoute_proxy: str = Field(default="", validation_alias="NARAROUTE_PROXY")
+    zenmux_proxy: str = Field(default="", validation_alias="ZENMUX_PROXY")
     fireworks_proxy: str = Field(default="", validation_alias="FIREWORKS_PROXY")
     novita_proxy: str = Field(default="", validation_alias="NOVITA_PROXY")
     cloudflare_proxy: str = Field(default="", validation_alias="CLOUDFLARE_PROXY")

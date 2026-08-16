@@ -182,6 +182,13 @@ _PROVIDER_FIELD_OVERRIDES: dict[str, dict[str, Any]] = {
             "Defaults to https://router.bynara.id/v1."
         ),
     },
+    "ZENMUX_API_KEY": {
+        "label": "ZenMux API Key",
+        "description": (
+            "ZenMux OpenAI-compatible multi-provider gateway API key for "
+            "zenmux.ai/api/v1; create one at zenmux.ai."
+        ),
+    },
 }
 
 

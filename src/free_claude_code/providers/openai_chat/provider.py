@@ -554,7 +554,7 @@ class _OpenAIChatStreamRunner:
                     )
                 break
 
-            except asyncio.CancelledError, GeneratorExit:
+            except (asyncio.CancelledError, GeneratorExit):
                 raise
             except Exception as error:
                 if attempt is not None and not attempt.accepted:
